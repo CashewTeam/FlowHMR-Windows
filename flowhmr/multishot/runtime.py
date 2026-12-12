@@ -444,7 +444,9 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
             from .shot_detection import camera_shots
 
             notify('已复用生成阶段的机位与人物观测', 45)
-            _, shot_images = camera_shots(video, first, len(joints), check)
+            detected_shots, shot_images = camera_shots(video, first, len(joints), check)
+            if job['params'].get('static_camera') and len(shots) <= 1:
+                shots = detected_shots
             boxes = _saved_boxes(directory, first, len(joints))
             if support is not None and not support.all():
                 continuity = _short_camera_continuity(video, first, valid, support, check)
@@ -534,7 +536,7 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
 
     camera, report = recover_camera(rt, K, joints, points, valid, shots, hw,
         gravity=gravity, track_start=first, check=check, notify=notify, observation_support=support,
-        image_continuity=continuity, shot_images=shot_images,
+        image_continuity=continuity, shot_images=shot_images, joined=bool(job.get('track_fragments')),
         shot_edge_limit=30 if job.get('shot_linking_report') else 9, register_cutaways=register)
     partial_runs = [row['source_frames'] for row in report['shots']
                     if 'partial_body_validated' in row.get('labels', ())]

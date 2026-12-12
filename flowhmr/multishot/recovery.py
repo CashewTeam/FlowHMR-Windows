@@ -96,7 +96,7 @@ def _continue_shot_edges(rt, K, joints, result, image_size_hw, start, end, obser
 def recover_camera(rt, K, joints, points, valid, shots, image_size_hw, *,
                    gravity=None, track_start=0, check=lambda: None,
                    notify=lambda message, progress: None, observation_support=None, image_continuity=None,
-                   shot_images=None, shot_edge_limit=9, register_cutaways=None):
+                   shot_images=None, shot_edge_limit=9, register_cutaways=None, joined=False):
     """Return camera and diagnostic report without mutating any caller array.
 
 Shot bounds are track-relative, half-open. Approved archived gravity is an
@@ -281,7 +281,7 @@ back to the long-window body orientation and ground constraint.
 
                         recovered = recover_supported_run(rt[a:b], K[a:b], joints[a:b], points[a:b],
                             usable[a:b], image_size_hw, up, scale_prior, check=check,
-                            ground_min=None if gravity_ok else 0.)
+                            ground_min=None if gravity_ok else 0., joined=joined)
                         rows.append(report)
                         if recovered is not None:
                             indices, path, verified = recovered

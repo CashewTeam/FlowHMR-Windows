@@ -292,19 +292,30 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
     has_final = engine.postprocess is not None or options['hamer']
     references = dropout_references(working_video, parts, first, last, cuts, options['cancel_check'])
     check = options['cancel_check'] or (lambda: None)
-    share_camera = (not options['static_camera'] and len(shots) > 1
-                    and getattr(engine.sam_extractor, 'estimator', None) is not None)
+    can_observe = getattr(engine.sam_extractor, 'estimator', None) is not None
+    share_camera = not options['static_camera'] and len(shots) > 1 and can_observe
+    cache_static = options['static_camera'] and can_observe and image_size_hw is not None
     arms = {}
     seam_cache = Path(sub_dir) / f'{name}_seam_observations.npz'
+    if share_camera or cache_static:
+        folder = Path(sub_dir) / 'linked'
+        video_hash = file_revision_digest(working_video)
+        n = last-first+1
+        observed_points = np.full((n, 70, 3), np.nan, dtype=np.float32)
+        detected = np.zeros(n, dtype=bool)
+    if cache_static:
+        # Keep the actual per-fragment crops. Re-observing an interpolated
+        # whole-track box after an ID switch can capture a different person.
+        from ..utils.runtime_vggt_camera import make_static_camera
+        fixed = make_static_camera(image_size_hw, frame_range=(first, last))
+        raw, K = fixed.camera_RT, fixed.K
+        folder.mkdir(exist_ok=True)
     if share_camera:
         if prepared_dir is None:
             parts = _include_verified_edge_frames(parts, references)
-        folder = Path(sub_dir) / 'linked'
-        video_hash = file_revision_digest(working_video)
         raw_folder = folder / f'raw-{video_hash[:16]}'
         raw_folder.mkdir(parents=True, exist_ok=True)
         camera_options = {'params': {'static_camera': False, 'vggt_interval': options['vggt_frame_interval']}}
-        n = last-first+1
         camera_progress = camera_progress or (lambda message, progress: None)
         camera_progress('按镜头估计共用相机', 0)
         raw, K, _ = estimate_shot_cameras(
@@ -314,8 +325,6 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
         )
         camera_progress('动作与反求共用相机已就绪', 100)
         ranges = np.array([[first+shot['start'], first+shot['end']] for shot in shots], dtype=np.int64)
-        observed_points = np.full((n, 70, 3), np.nan, dtype=np.float32)
-        detected = np.zeros(n, dtype=bool)
         try:
             arms = measure_cut_arms(engine, working_video, parts, (), cuts, seam_cache,
                                     options['cancel_check'], MAX_DROPOUT, shared_camera=(first, K))
@@ -347,8 +356,8 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
         save_npz(detection, bbox=boxes, start_end=np.array([start,end]), observed_frames=observed,
                  detection_request=detection_request_key((start,end)), track_id=np.int64(track_id), **extra)
         shared = None
+        section = slice(start-first, end-first+1)
         if share_camera:
-            section = slice(start-first, end-first+1)
             shared = dict(frame_range=(start, end), RT=raw[section], K=K[section],
                           shot_ranges=ranges, pose_support=pose_support)
         engine.process_video(video_path, str(work), start_frame=start, end_frame=end,
@@ -356,8 +365,9 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
                              prepared_inputs_dir=prepared_dir, shared_camera=shared, **options)
         mode = 'static' if options['static_camera'] else 'vggt'
         cameras.append(inputs / f'{name}_{mode}_camera.npz')
-        if share_camera:
-            with np.load(inputs / f'{name}_sam3d_feat.pt.observations.npz', allow_pickle=False) as data:
+        if share_camera or cache_static:
+            suffix = '_static' if cache_static else ''
+            with np.load(inputs / f'{name}_sam3d_feat{suffix}.pt.observations.npz', allow_pickle=False) as data:
                 if (not np.array_equal(data['source_frames'], np.arange(start, end+1))
                         or not np.array_equal(data['K'], K[section])
                         or not np.array_equal(data['boxes'], boxes)):
@@ -383,7 +393,7 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
     if has_final:
         final, report = stitch_fragments(final_parts, first, last, cuts=cuts, references=references, observed_arms=arms)
         save_composed_motion(final, os.path.join(sub_dir, f'{name}_seed{seed}'), engine.smpl_model_path)
-    if share_camera:
+    if share_camera or cache_static:
         motion = final if has_final else origin
         valid = validity(motion.get('valid_frames'), len(observed_points))
         observed_points[~(detected & valid)] = np.nan

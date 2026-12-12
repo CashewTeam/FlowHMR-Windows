@@ -1432,7 +1432,7 @@ class V2MInferenceEngine:
         shots = track_shots(shot_ranges, s, e)
         can_observe = getattr(self.sam_extractor, "estimator", None) is not None
         edited_track = len(shots) > 1 and can_observe
-        record_observations = edited_track or shared_camera is not None
+        record_observations = edited_track or shared_camera is not None or (static_camera and can_observe)
         if record_observations:
             tracked = np.arange(s, e + 1) if detected_frames is None else detected_frames
             observed, usable = observed_motion_frames(tracked, s, t_track)
@@ -1555,7 +1555,7 @@ class V2MInferenceEngine:
         if feature_cached and record_observations:
             try:
                 with np.load(bbox_npz_path, allow_pickle=False) as selected:
-                    selected_boxes = selected["bbox"]
+                    bbox_track = selected["bbox"]
                 with np.load(observations_path, allow_pickle=False) as saved:
                     orientation = saved["orientation"]
                     points = saved["points"]
@@ -1564,7 +1564,7 @@ class V2MInferenceEngine:
                             and np.isfinite(points[observed]).all()
                             and np.array_equal(saved["K"], camera_result.K)
                             and np.array_equal(saved["source_frames"], np.arange(s, e + 1))
-                            and np.array_equal(saved.get("boxes"), selected_boxes)):
+                            and np.array_equal(saved.get("boxes"), bbox_track)):
                         body_observations = orientation
             except (OSError, ValueError, KeyError):
                 pass
@@ -1773,6 +1773,30 @@ class V2MInferenceEngine:
             _pcb(StageName.GENERATION, 55, "正在平滑动作")
             output = smooth_motion(output, smoothing_frames)
             print(f"  [gen] smoothing sigma={smoothing_frames:g} frames")
+
+        if static_camera and record_observations and T >= 9:
+            from flowhmr.utils.jump_recovery import apply_lift, fixed_background, jump_lift
+
+            def stationary(start, peak, end):
+                return fixed_background(working_video, s, bbox_track, camera_result.K, start, peak, end,
+                                        cancel_check or (lambda: None))
+
+            # Bound FK memory for long clips, including low-VRAM staged inference.
+            joints = np.empty((T, 52, 3), np.float32)
+            with torch.no_grad():
+                for start in range(0, T, 256):
+                    if cancel_check is not None:
+                        cancel_check()
+                    block = slice(start, start+256)
+                    positions = forward_smpl_batch(self.body_model, output["rot6d"][:, block],
+                                                   output["shapes"], output["trans"][:, block])
+                    joints[block] = positions[0].float().cpu().numpy()
+            lift = jump_lift(points, camera_result.K, bbox_track, observed, joints,
+                             (video_meta.height, video_meta.width), stationary)
+            if lift.any():
+                output = apply_lift(output, lift)
+                _details(jump_recovery=dict(frames=int((lift > 0).sum()), peak_correction_m=float(lift.max())))
+                print(f"  [jump] recovered missing height up to {lift.max():.3f} m")
 
         origin_output = {k: v.clone() if isinstance(v, Tensor) else v
                         for k, v in output.items()}
