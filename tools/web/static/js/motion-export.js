@@ -340,6 +340,22 @@ export function initMotionExport(getBodyVariant, viewer) {
   };
 }
 
+// Source metadata uses absolute half-open ranges. A standalone VMD starts
+// at zero, while a scene keeps each actor on the original video timeline.
+function vmdVisibility(ranges, sourceStart, frameCount, exportStart) {
+  if (ranges == null) return null;
+  const visible = [];
+  for (const [a, b] of [...ranges].sort((left, right) => left[0] - right[0])) {
+    const start = exportStart + Math.max(0, a - sourceStart);
+    const end = exportStart + Math.min(frameCount, b - sourceStart);
+    if (end <= start) continue;
+    const last = visible.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else visible.push([start, end]);
+  }
+  return visible;
+}
+
 export async function makeVmd(actors, filename, target, signal, { withCamera = false } = {}) {
   if (!actors.length) throw appError("export.vmd_character_unavailable");
   const [solverModule, { encodePmxVmd, packPmxVmdZip, sparsifyVmd }] = await Promise.all([
@@ -359,11 +375,13 @@ export async function makeVmd(actors, filename, target, signal, { withCamera = f
         : solverModule.genericVmdRig(motion, actor.poseOffsets);
       const rig = solver.cameraRig;
       const sceneTrack = actor.sceneTrack ?? { yaw: actor.yaw, offset: actor.offset };
-      const placement = frame => scenePlacement(sceneTrack, actor.start + frame);
+      const sourceStart = actor.cameraStart ?? actor.start;
+      const placement = frame => scenePlacement(sceneTrack, sourceStart + frame);
+      const visibleRanges = vmdVisibility(sceneTrack.visible_ranges, sourceStart, motion.frames, actor.start);
       let onSample;
       if (withCamera && !files.length && rig) {
         const samples = [], pelvis = new Vector3();
-        cameraTransform = animatedCameraTransform(rig.scale, actor.cameraStart, samples);
+        cameraTransform = animatedCameraTransform(rig.scale, sourceStart, samples);
         onSample = (frame) => {
           rig.sampledPelvis(pelvis);
           samples.push(pelvisCameraTransform(rig.scale, motion, frame, pelvis.toArray(), placement(frame)).translation);
@@ -372,7 +390,7 @@ export async function makeVmd(actors, filename, target, signal, { withCamera = f
       const bytes = await encodePmxVmd({
         solver, rest: target ? asset.rest : solver.rest, modelName: target ? asset.name : "FlowHMR",
         frameCount: motion.frames, fps: actor.fps, startFrame: actor.start, sceneEndFrame: actor.sceneEnd,
-        placement, visibleRanges:sceneTrack.visible_ranges, signal, onSample,
+        placement, visibleRanges, signal, onSample,
       });
       let encoded = bytes;
       if (target && actor.keyframeParams) {
