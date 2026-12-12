@@ -63,6 +63,7 @@ export default Object.freeze({
   "camera.recompute_failed_old": "카메라 재계산에 실패했습니다. 이전 카메라는 계속 확인하고 내보낼 수 있습니다.",
   "camera.recompute_cancelled_old": "카메라 재계산을 중지했습니다. 이전 카메라는 계속 확인하고 내보낼 수 있습니다.",
   "camera.partial_coverage": "{total}프레임 중 {valid}프레임의 카메라를 복원했습니다. 누락 구간의 모션은 다른 뷰에서 확인할 수 있습니다.",
+  "camera.projection_warning": "원본 {start}~{end} 프레임에서 인물 위치가 크게 어긋납니다. 카메라 미리보기를 확인하세요.",
   "camera.shared": "여러 인물이 장면의 카메라를 공유합니다. 체형이 서로 다르면 내보낼 카메라에 첫 번째로 선택한 캐릭터의 배율을 사용합니다.",
   "camera.label_trusted": "움직임을 뒷받침하는 관측 있음",
   "camera.label_fast_supported": "빠른 카메라 움직임 유지",

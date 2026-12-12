@@ -97,4 +97,7 @@ def transform_parameters(value, camera):
 def project(RT, K, points):
     xyz = np.einsum('tij,tkj->tki', RT[:, :3, :3], points) + RT[:, None, :3, 3]
     uvw = np.einsum('tij,tkj->tki', K, xyz)
-    return uvw[..., :2] / uvw[..., 2:], xyz[..., 2]
+    # Masked frames can contain placeholder joints on the camera plane.
+    # Preserve depth for visibility tests and leave their pixels undefined.
+    depth = uvw[..., 2:]
+    return uvw[..., :2] / np.where(depth == 0., np.nan, depth), xyz[..., 2]

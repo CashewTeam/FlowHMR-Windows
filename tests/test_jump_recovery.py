@@ -3,12 +3,12 @@ import unittest
 import numpy as np
 import torch
 
-from flowhmr.utils.jump_recovery import apply_lift, jump_lift
+from flowhmr.utils.jump_recovery import JointWindows, apply_lift, jump_lift, landing_offsets
 
 
-def take(height=.35, present=0.):
+def take(height=.35, present=0., duration=16):
     n = 55
-    t = (np.arange(n)-16)/16.
+    t = (np.arange(n)-16)/duration
     arc = np.maximum(0., 4*t*(1-t))
     # Fixed camera with a 200 px/m image scale, shoes fully in view.
     points = np.zeros((n, 70, 3))
@@ -28,6 +28,86 @@ def take(height=.35, present=0.):
 
 
 class JumpRecoveryTest(unittest.TestCase):
+    def test_do_not_compute_skeleton_for_non_flights_or_across_cuts(self):
+        def unexpected(block):
+            self.fail(f'unexpected skeleton computation for {block}')
+
+        for args in (take(height=0.), take(height=.087, duration=16)):
+            args['joints'] = JointWindows(len(args['points']), unexpected)
+            self.assertFalse(jump_lift(**args).any())
+        args = take()
+        args['joints'] = JointWindows(len(args['points']), unexpected)
+        shots = [dict(start=0, end=24), dict(start=24, end=55)]
+        self.assertFalse(jump_lift(**args, shots=shots).any())
+
+    def test_skeleton_blocks_cached_across_takeoff_landing_and_shot_boundaries(self):
+        args = take(present=.06)
+        expected = jump_lift(**args)
+        calls = []
+        joints = args['joints']
+
+        def evaluate(block):
+            calls.append((block.start, block.stop))
+            return joints[block]
+
+        args['joints'] = JointWindows(len(joints), evaluate, block_size=13)
+        shots = [dict(start=0, end=10), dict(start=10, end=55)]
+        result = jump_lift(**args, shots=shots)
+        np.testing.assert_array_equal(result, expected)
+        self.assertEqual(calls, [(13, 26), (26, 39)])
+        landing_offsets(result, args['points'], args['observed'], args['joints'])
+        self.assertEqual(calls, [(13, 26), (26, 39), (0, 13)])
+        np.testing.assert_array_equal(args['joints'][31:55], joints[31:55])
+        self.assertEqual(calls[-2:], [(39, 52), (52, 55)])
+
+    def test_side_jump_offsets_only_missing_travel_and_preserves_grounded_stances(self):
+        args = take()
+        lift = jump_lift(**args)
+        points, joints = args['points'], args['joints']
+        points[:, [5, 9, 13], 0] = .15
+        points[:, [6, 10, 14], 0] = -.15
+        joints[:, [16, 17, 1, 2, 7, 8]] = points[:, [5, 6, 9, 10, 13, 14]] * [1, -1, -1]
+        step = .45*np.clip((np.arange(len(lift))-16)/16., 0, 1)
+        points[:, :, 0] += step[:, None]
+        travel = landing_offsets(lift, points, args['observed'], joints)
+        np.testing.assert_allclose(travel[:, 0], step, atol=1e-5)
+        np.testing.assert_allclose(travel[:, 1:], 0., atol=1e-5)
+        # A detector gap or a jump that already travels needs no offset.
+        missing = args['observed'].copy()
+        missing[20] = False
+        self.assertFalse(landing_offsets(lift, points, missing, joints).any())
+        joints[:, :, 0] += step[:, None]
+        self.assertFalse(landing_offsets(lift, points, args['observed'], joints).any())
+        # A steady drift is not evidence for changing the landing position.
+        joints[:, :, 0] -= step[:, None]
+        points[:, :, 0] += (np.arange(len(lift))*.02-step)[:, None]
+        self.assertFalse(landing_offsets(lift, points, args['observed'], joints).any())
+
+    def test_low_hops_need_duration_and_torso_agreement(self):
+        hop = take(height=.087, duration=8)
+        self.assertAlmostEqual(float(jump_lift(**hop).max()), .087, delta=.004)
+        partial = take(height=.087, duration=8, present=.03)
+        self.assertAlmostEqual(float(jump_lift(**partial).max()), .057, delta=.004)
+        self.assertFalse(jump_lift(**take(height=.087, duration=16)).any())
+        hop['points'][18:23, [5, 6], 1] += .04
+        self.assertFalse(jump_lift(**hop).any())
+
+    def test_static_obstacle_can_briefly_hide_shoes_near_apex(self):
+        args = take()
+        args['boxes'][20:29, 3] = 356.
+        self.assertAlmostEqual(float(jump_lift(**args).max()), .35, delta=.01)
+        args['boxes'][24, 3] -= 15.
+        self.assertFalse(jump_lift(**args).any())
+        args['boxes'][17:32, 3] = 356.
+        self.assertFalse(jump_lift(**args).any())
+
+    def test_rise_onto_a_flat_platform_is_not_a_jump(self):
+        args = take(0.)
+        rise = .22*np.interp(np.arange(55), [14, 18, 30, 34], [0, 1, 1, 0])
+        args['points'][:, :, 1] -= rise[:, None]
+        args['boxes'][:, [1, 3]] -= 200*rise[:, None]
+        self.assertFalse(jump_lift(**args).any())
+
     def test_missing_height_restored_only_in_flight(self):
         for present in [0., .2, .35]:
             lift = jump_lift(**take(present=present))

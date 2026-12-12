@@ -66,6 +66,8 @@ export function cameraQualityMessage(quality, coverage) {
   const gaps = coverage && coverage.status !== 'complete'
     ? m('camera.partial_coverage', { valid: coverage.valid_frames, total: coverage.total_frames })
     : quality?.reason === 'camera_coverage' ? m('camera.confidence_hint') : '';
-  if (gravity && gaps) return () => `${localize(gravity)} ${localize(gaps)}`;
-  return gravity || gaps;
+  const range = quality?.projection_warning;
+  const alignment = range && m('camera.projection_warning', { start: range[0] + 1, end: range[1] });
+  const notices = [gravity, gaps, alignment].filter(Boolean);
+  return notices.length > 1 ? () => notices.map(localize).join(' ') : notices[0] || '';
 }

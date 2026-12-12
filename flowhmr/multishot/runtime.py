@@ -16,7 +16,7 @@ from uuid import uuid4
 from zipfile import BadZipFile
 import numpy as np
 
-from .quality import camera_coverage, camera_quality
+from .quality import camera_coverage, camera_quality, projection_check
 from .recovery import recover_camera
 from .timeline import intervals, validity
 
@@ -359,20 +359,26 @@ def _saved_boxes(directory, first, count):
 def _refine_fixed_path(video, folder, camera, report, rt, K, joints, points, boxes, shots,
                        eligible, valid, device, release_cuda, check, notify):
     """Use installed weights only. The action's camera mode remains independent."""
-    if boxes is None or str(device).split(':', 1)[0] != 'cuda':
+    if boxes is None:
         return camera
-    import torch
-    from ..model_files import VGGT, file_present, resolve_model
-    from ..runtime_rocm import uses_shared_memory
-    from ..utils.runtime_vggt_camera import extract_vggt_camera_isolated
     from .fixed_camera_refinement import refine_fixed_shots
 
-    if uses_shared_memory(torch, device) or not file_present(resolve_model(VGGT)):
+    # A fixed-pivot rotation needs background correspondences, not a depth
+    # network. Keep that path available when VGGT cannot run on this device.
+    use_vggt = False
+    if str(device).split(':', 1)[0] == 'cuda':
+        import torch
+        from ..model_files import VGGT, file_present, resolve_model
+        from ..runtime_rocm import uses_shared_memory
+        use_vggt = not uses_shared_memory(torch, device) and file_present(resolve_model(VGGT))
+    if not use_vggt and not any(row.get('gravity_source') == 'image' for row in report['shots']):
         return camera
 
     first = camera.track_start
 
     def estimate(a, b):
+        from ..utils.runtime_vggt_camera import extract_vggt_camera_isolated
+
         output = folder / f'raw_verified_motion_{first+a}_{first+b-1}.npz'
         result = extract_vggt_camera_isolated(str(video), output_npz=str(output),
             frame_range=(first+a, first+b-1), expected_len=b-a, device=device,
@@ -388,7 +394,8 @@ def _refine_fixed_path(video, folder, camera, report, rt, K, joints, points, box
                                observation_support=eligible, person_boxes=boxes, release_cuda=release_cuda)
 
     return refine_fixed_shots(video, camera, report, rt, K, joints, points, boxes, shots, eligible, valid,
-                              estimate=estimate, measure_gravity=measure, check=check, notify=notify)
+                              estimate=estimate if use_vggt else None, measure_gravity=measure,
+                              check=check, notify=notify)
 
 
 def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambda: None,
@@ -551,6 +558,7 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
         camera = _refine_fixed_path(video, folder, camera, report, rt, K, joints, points,
             boxes if boxes is not None else _saved_boxes(directory, first, len(joints)),
             shots, eligible, valid, device, release_cuda or nullcontext, check, notify)
+    report['projection_check'] = projection_check(camera, K, points, joints, eligible)
     visible_ranges = (job.get('fragment_stitching') or {}).get('visible_ranges')
     if visible_ranges is not None:
         report['visible_ranges'] = visible_ranges

@@ -68,6 +68,7 @@ export default Object.freeze({
   "camera.recompute_failed_old": "相机重算失败，原有机位仍可查看和导出。",
   "camera.recompute_cancelled_old": "相机重算已停止，原有机位仍可查看和导出。",
   "camera.partial_coverage": "已恢复 {valid}/{total} 帧机位。切到其他视角可查看缺失区间的动作。",
+  "camera.projection_warning": "原片第 {start}–{end} 帧的人物与反求画面对齐偏差较大，请预览核对。",
   "camera.shared": "多人共用场景对齐时的机位。不同体型共用一台摄像机，导出以首个所选角色的缩放为准。",
   "camera.label_trusted": "运动依据充分",
   "camera.label_fast_supported": "保留快速运镜",

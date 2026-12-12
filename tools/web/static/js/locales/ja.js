@@ -63,6 +63,7 @@ export default Object.freeze({
   "camera.recompute_failed_old": "カメラの再計算に失敗しました。以前のカメラは表示、書き出しできます。",
   "camera.recompute_cancelled_old": "カメラの再計算を停止しました。以前のカメラは表示、書き出しできます。",
   "camera.partial_coverage": "{total} フレーム中 {valid} フレームのカメラを復元しました。欠落区間のモーションは別のビューで確認できます。",
+  "camera.projection_warning": "元動画の {start}～{end} フレームで人物の位置が大きくずれています。カメラプレビューを確認してください。",
   "camera.shared": "複数人物で共有するシーンのカメラです。体型が異なる場合、書き出すカメラには最初に選択したキャラクターのスケールを使用します。",
   "camera.label_trusted": "動きを裏付ける観測あり",
   "camera.label_fast_supported": "速いカメラ移動を維持",

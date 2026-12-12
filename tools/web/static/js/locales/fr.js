@@ -63,6 +63,7 @@ export default Object.freeze({
   "camera.recompute_failed_old": "Échec du recalcul. Vous pouvez toujours afficher et exporter la caméra précédente.",
   "camera.recompute_cancelled_old": "Recalcul arrêté. Vous pouvez toujours afficher et exporter la caméra précédente.",
   "camera.partial_coverage": "Caméra reconstruite pour {valid} images sur {total}. Changez de vue pour voir le mouvement dans les intervalles manquants.",
+  "camera.projection_warning": "Le personnage est décalé sur les images {start} à {end} de la vidéo source. Vérifiez l’aperçu de la caméra.",
   "camera.shared": "Une caméra est partagée par la scène. Si les morphologies diffèrent, l’export utilise l’échelle du premier personnage sélectionné.",
   "camera.label_trusted": "Mouvement étayé par les observations",
   "camera.label_fast_supported": "Mouvements rapides conservés",

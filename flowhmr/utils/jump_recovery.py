@@ -48,7 +48,69 @@ def fixed_background(video, first, boxes, K, start, peak, end, check):
         capture.release()
 
 
-def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary):
+def _flight_supported(clearance, motion, crop_error, arc, height):
+    """Reject steps and check extra cues for low hops or briefly hidden shoes."""
+    error = np.percentile(abs(clearance - height*arc), 80)
+    if height < .065 or error > max(.025, .14*height):
+        return False
+    # A person can move up onto a platform and stay there. A long flat top
+    # is inconsistent with the rise and descent of a jump of this height.
+    if np.count_nonzero(clearance > .9*height) > .55*len(arc):
+        return False
+    cropped = np.abs(crop_error) > .14
+    if not cropped.any() and height >= .10:
+        return True
+
+    # At 30 fps, a symmetric flight lasting t seconds rises g*t^2/8.
+    # Only use this as a consistency check, never to set the recovered height.
+    ballistic = 9.81 / 8 * ((len(arc)-1)/30)**2
+    if not .65*ballistic <= height <= 1.45*ballistic:
+        return False
+    if np.percentile(abs(motion - height*arc[:, None]), 85) > max(.018, .13*height):
+        return False
+    if cropped.any():
+        # The bottom edge can stop at a stationary foreground object. Its
+        # separation from the soles then narrows at the top of the jump.
+        hidden = crop_error < -.06
+        if (height < .14 or crop_error.min() < -.28 or crop_error.max() > .14
+                or hidden[:3].any() or hidden[-3:].any() or len(intervals(hidden)) != 1
+                or not hidden[len(arc)//2] or np.ptp((clearance-crop_error)[hidden]) > .04):
+            return False
+    return True
+
+
+class JointWindows:
+    """Compute only the skeleton blocks touched by a plausible flight."""
+
+    def __init__(self, count, evaluate, block_size=256):
+        self.count = count
+        self.evaluate = evaluate
+        self.block_size = block_size
+        self.blocks = {}
+
+    def __getitem__(self, window):
+        # Flight and stance windows are short. Keep the same batch boundaries
+        # as full-track inference, including a candidate across two batches.
+        first = window.start // self.block_size * self.block_size
+        parts = []
+        for start in range(first, window.stop, self.block_size):
+            if start not in self.blocks:
+                self.blocks[start] = self.evaluate(slice(start, min(self.count, start+self.block_size)))
+            parts.append(self.blocks[start][max(0, window.start-start):window.stop-start])
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+
+def _runs(usable, shots):
+    if not shots:
+        yield from intervals(usable)
+        return
+    for shot in shots:
+        start = shot['start']
+        for lo, hi in intervals(usable[start:shot['end']]):
+            yield start+lo, start+hi
+
+
+def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary, *, shots=None):
     """Return only the vertical displacement missing from the generated pose.
 
     Fit a flight arc to the common residual of shoulders, hips and the lower
@@ -76,15 +138,13 @@ def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary):
             usable[a:b] = False
     screen = -pixels[:, :, 1]
     soles = screen[:, 6:].min(1)
-    generated = np.column_stack((joints[:, [16, 17], 1].mean(1), joints[:, [1, 2], 1].mean(1),
-                                 joints[:, [7, 8], 1].min(1)))
     tracked = np.column_stack((screen[:, :2].mean(1), screen[:, 2:4].mean(1), screen[:, 4:6].min(1)))
-    for lo, hi in intervals(usable):
+    for lo, hi in _runs(usable, shots):
         if hi-lo < 9:
             continue
         scale = np.median(depth[lo:hi, :4]) / np.median(K[lo:hi, 1, 1])
         feet = median_filter(soles[lo:hi], size=3, mode='nearest')
-        peaks, spans = find_peaks(feet, prominence=.09/scale, width=3, rel_height=.9, wlen=35)
+        peaks, spans = find_peaks(feet, prominence=.06/scale, width=3, rel_height=.9, wlen=35)
         for peak, left, right in zip(peaks, spans['left_ips'], spans['right_ips']):
             start, end, peak = lo+int(np.floor(left)), lo+int(np.ceil(right)), lo+int(peak)
             if min(peak-start, end-peak) < 3 or not 7 <= end-start <= 30:
@@ -97,37 +157,98 @@ def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary):
                 continue
             z = np.median(depth[sl, :4], axis=1)
             metres = np.median(z) / np.median(K[sl, 1, 1])
-            # Abrupt changes in subject scale or inconsistent crops are not jumps.
-            if (np.ptp(z) > .18*np.median(z)
-                    or np.max(np.abs(soles[sl]+boxes[sl, 3])) * metres > .14):
+            if np.ptp(z) > .18*np.median(z):
                 continue
             t = np.linspace(0., 1., end-start+1)
             arc = 4*t*(1-t)
 
             def relative(values):
-                before = np.median(values[start-2:start+1], axis=0)
-                after = np.median(values[end:end+3], axis=0)
-                return values[sl] - (before + t[:, None] * (after-before))
+                before = np.median(values[:3], axis=0)
+                after = np.median(values[-3:], axis=0)
+                return values[2:-2] - (before + t[:, None] * (after-before))
 
-            clearance = relative(soles[:, None])[:, 0] * metres
-            motion = relative(tracked) * metres
-            residual = motion - relative(generated)
+            window = slice(start-2, end+3)
+            clearance = relative(soles[window, None])[:, 0] * metres
+            motion = relative(tracked[window]) * metres
             middle = (arc >= .75) & observed[sl]
-            if middle.sum() < 3:
+            if middle.sum() < 3 or np.median(motion[middle, 1]) < .05:
                 continue
+            rise = np.median(clearance[middle]/arc[middle])
+            crop_error = (soles[sl] + boxes[sl, 3]) * metres
+            if not _flight_supported(clearance, motion, crop_error, arc, rise):
+                continue
+
+            pose = joints[window]
+            generated = np.column_stack((pose[:, [16, 17], 1].mean(1), pose[:, [1, 2], 1].mean(1),
+                                         pose[:, [7, 8], 1].min(1)))
+            residual = motion - relative(generated)
             missing = np.median(residual[middle]/arc[middle, None], axis=0)
-            if (np.median(clearance[middle]) < .08 or np.median(motion[middle, 1]) < .06
-                    or missing.min() < .045 or np.ptp(missing) > .18):
+            if not np.isfinite(missing).all() or missing.min() < .045 or np.ptp(missing) > .18:
                 continue
-            height = min(np.median(missing), np.median(clearance[middle]/arc[middle]))
-            if not .065 <= height <= .8:
+            height = min(np.median(missing), rise)
+            # A low hop may already have a few centimetres of predicted
+            # height. Keep the stricter trajectory checks for these cases.
+            if height > .8 or (rise >= .10 and height < .06):
                 continue
             if stationary(start, peak, end):
                 lift[sl] = arc * height
     return lift
 
 
-def apply_lift(output, lift):
+def landing_offsets(lift, points, observed, joints):
+    """Restore a missing sideways landing only between two stationary stances.
+
+    The movement must already be verified as airborne against a fixed
+    background. Do not move planted feet to follow continuous screen drift.
+    """
+    from flowhmr.multishot.alignment import MH, SM, body_facing_rotation
+
+    result = np.zeros((len(lift), 3), np.float32)
+    for a, b in intervals(lift > 0):
+        start, end = a-1, b
+        if start < 6 or end+6 >= len(lift):
+            continue
+        block = slice(start-6, end+7)
+        if not observed[block].all():
+            continue
+        scene = points[block][:, MH]
+        body = joints[block][:, SM]
+        if (not np.isfinite(scene).all() or (scene[:, :, 2] <= .05).any()
+                or np.ptp(scene[:, 6:8, 2].mean(1)) > .25):
+            continue
+        # Shoulders, pelvis and ankles must all translate together in the
+        # source, while the generated body remains in place.
+        pairs = [0, 1, 6, 7, 10, 11]
+        x = scene[:, pairs, 0].reshape(len(scene), 3, 2).mean(2)
+        left, right = np.median(x[:7], axis=0), np.median(x[-7:], axis=0)
+        shift = right-left
+        distance = np.median(shift)
+        if (not .18 <= abs(distance) <= 1.2 or np.ptp(shift) > .08
+                or np.ptp(x[:7], axis=0).max() > .06 or np.ptp(x[-7:], axis=0).max() > .06
+                or np.max(abs(x[6:-6]-np.linspace(left, right, end-start+1))) > .08):
+            continue
+        root = body[:, 6:8].mean(1)
+        if np.linalg.norm(np.ptp(root[:, [0, 2]], axis=0)) > .09:
+            continue
+        # The camera's right vector need not be the avatar's local X axis.
+        identity = np.broadcast_to(np.eye(4), (7, 4, 4))
+        try:
+            first = body_facing_rotation(identity, scene[:7], body[:7])[:, 0]
+            last = body_facing_rotation(identity, scene[-7:], body[-7:])[:, 0]
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        if first @ last < .985 or max(abs(first[1]), abs(last[1])) > .15:
+            continue
+        axis = first+last
+        axis[1] = 0.
+        axis /= np.linalg.norm(axis)
+        existing = np.median(root[-7:], axis=0) - np.median(root[:7], axis=0)
+        delta = (distance - existing @ axis) * axis
+        result[start+1:end+1] = delta / (end-start)
+    return np.cumsum(result, axis=0)
+
+
+def apply_lift(output, lift, travel=None):
     """Move the entire skeleton before foot IK and clear false contacts only in flight."""
     import torch
 
@@ -135,6 +256,8 @@ def apply_lift(output, lift):
     trans = output['trans'].clone()
     delta = torch.as_tensor(lift, device=trans.device, dtype=trans.dtype)
     trans[0, :, 1] += delta
+    if travel is not None:
+        trans[0] += torch.as_tensor(travel, device=trans.device, dtype=trans.dtype)
     result['trans'] = trans
     if 'foot_contacts' in output:
         contacts = output['foot_contacts'].clone()

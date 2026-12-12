@@ -1775,27 +1775,30 @@ class V2MInferenceEngine:
             print(f"  [gen] smoothing sigma={smoothing_frames:g} frames")
 
         if static_camera and record_observations and T >= 9:
-            from flowhmr.utils.jump_recovery import apply_lift, fixed_background, jump_lift
+            from flowhmr.utils.jump_recovery import JointWindows, apply_lift, fixed_background, jump_lift, landing_offsets
 
             def stationary(start, peak, end):
                 return fixed_background(working_video, s, bbox_track, camera_result.K, start, peak, end,
                                         cancel_check or (lambda: None))
 
-            # Bound FK memory for long clips, including low-VRAM staged inference.
-            joints = np.empty((T, 52, 3), np.float32)
-            with torch.no_grad():
-                for start in range(0, T, 256):
-                    if cancel_check is not None:
-                        cancel_check()
-                    block = slice(start, start+256)
-                    positions = forward_smpl_batch(self.body_model, output["rot6d"][:, block],
-                                                   output["shapes"], output["trans"][:, block])
-                    joints[block] = positions[0].float().cpu().numpy()
+            @torch.no_grad()
+            def evaluate_joints(block):
+                if cancel_check is not None:
+                    cancel_check()
+                positions = forward_smpl_batch(self.body_model, output["rot6d"][:, block],
+                                               output["shapes"], output["trans"][:, block])
+                return positions[0].float().cpu().numpy()
+
+            joints = JointWindows(T, evaluate_joints)
             lift = jump_lift(points, camera_result.K, bbox_track, observed, joints,
-                             (video_meta.height, video_meta.width), stationary)
+                             (video_meta.height, video_meta.width), stationary, shots=shots)
             if lift.any():
-                output = apply_lift(output, lift)
-                _details(jump_recovery=dict(frames=int((lift > 0).sum()), peak_correction_m=float(lift.max())))
+                travel = None if edited_track else landing_offsets(lift, points, observed, joints)
+                output = apply_lift(output, lift, travel)
+                correction = dict(frames=int((lift > 0).sum()), peak_correction_m=float(lift.max()))
+                if travel is not None and travel.any():
+                    correction['lateral_correction_m'] = float(np.linalg.norm(travel, axis=1).max())
+                _details(jump_recovery=correction)
                 print(f"  [jump] recovered missing height up to {lift.max():.3f} m")
 
         origin_output = {k: v.clone() if isinstance(v, Tensor) else v

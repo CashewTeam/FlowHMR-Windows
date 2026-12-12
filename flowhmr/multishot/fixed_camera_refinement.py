@@ -194,13 +194,26 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
             displacement = _background_shift(pictures, matcher, threshold)
             if displacement < threshold:
                 continue
-            try:
-                notify(f'反求镜头 {shot["id"]+1} 的推拉与转向', 96)
-                rt, lens = estimate(a,b)
-                background = _background_validation(pictures, sampled-a, rt[sampled-a], lens[sampled-a], matcher)
-            except (OSError, RuntimeError, ValueError, np.linalg.LinAlgError, cv2.error) as exc:
-                print(f'  [camera] moving proposal skipped: {type(exc).__name__}: {exc}', flush=True)
-                continue
+            notify(f'反求镜头 {shot["id"]+1} 的推拉与转向', 96)
+            background = None
+            if estimate is not None:
+                try:
+                    rt, lens = estimate(a,b)
+                    background = _background_validation(pictures, sampled-a, rt[sampled-a], lens[sampled-a], matcher)
+                except (OSError, RuntimeError, ValueError, np.linalg.LinAlgError, cv2.error) as exc:
+                    print(f'  [camera] moving proposal skipped: {type(exc).__name__}: {exc}', flush=True)
+            if background is None and camera.camera_valid[sl].all():
+                # Panning around one pivot has no stereo baseline. Validate
+                # it independently of VGGT and keep the same body error gates.
+                from .pivot_camera import pivot_path
+                try:
+                    pivot = pivot_path(cap, camera.track_start+a, boxes[sl], K[sl], pictures, sampled-a,
+                                       detector, matcher, check)
+                except (ValueError, np.linalg.LinAlgError, cv2.error):
+                    pivot = None
+                if pivot is not None:
+                    rt, background = pivot
+                    lens = K[sl]
             if background is not None:
                 proposal_rt[sl], proposal_K[sl] = rt, lens
                 candidates[shot['id']] = dict(background, matched_displacement_px=displacement)

@@ -70,6 +70,7 @@ export default Object.freeze({
   "camera.recompute_failed_old": "攝影機重算失敗，原有機位仍可檢視和匯出。",
   "camera.recompute_cancelled_old": "攝影機重算已停止，原有機位仍可檢視和匯出。",
   "camera.partial_coverage": "已恢復 {valid}/{total} 影格的機位。切換視角即可檢視缺失區段的動作。",
+  "camera.projection_warning": "原片第 {start}–{end} 影格的人物與還原畫面有明顯偏差，請檢查預覽。",
   "camera.shared": "多人共用場景對齊時的機位。不同體型以首個所選角色的縮放為準。",
   "camera.label_trusted": "運動依據充分",
   "camera.label_fast_supported": "保留快速運鏡",

@@ -68,6 +68,7 @@ export default Object.freeze({
   "camera.recompute_failed_old": "Camera recomputation failed. You can still view and export the previous camera.",
   "camera.recompute_cancelled_old": "Camera recomputation stopped. You can still view and export the previous camera.",
   "camera.partial_coverage": "Camera recovered for {valid}/{total} frames. Switch views to see the motion in missing intervals.",
+  "camera.projection_warning": "The character may be misaligned in source frames {start}–{end}. Check the camera preview.",
   "camera.shared": "One camera in the shared scene. Different body sizes use the first selected character's scale for camera export.",
   "camera.label_trusted": "Supported motion",
   "camera.label_fast_supported": "Fast motion retained",
