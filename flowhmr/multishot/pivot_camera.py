@@ -9,6 +9,66 @@ def _rays(points, K):
     return xyz / np.linalg.norm(xyz, axis=1, keepdims=True)
 
 
+def reframed_path(capture, first, K, points, check):
+    """Verify a digitally shifted shot from repeated image content at its borders.
+
+    On a plain backdrop, following the silhouette alone can turn a real
+    jump into camera motion. Require independent evidence of reflected
+    pixels outside the source field, and validate the full overlapping area.
+    """
+    import cv2
+
+    if not 16 <= len(K) <= 300 or not np.allclose(K, K[0]):
+        return None
+    depth = np.median(points[:, [5,6,9,10], 2])
+    if not np.isfinite(depth) or depth <= .1 or not capture.set(cv2.CAP_PROP_POS_FRAMES, int(first)):
+        return None
+    shifts, border_errors = [], []
+    for i in range(len(K)):
+        check()
+        ok, image = capture.read()
+        if not ok:
+            return None
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        scale = min(1., 800/max(gray.shape))
+        if scale < 1.:
+            gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        gray = gray.astype(np.float32)
+        h, w = gray.shape
+        if i == 0:
+            if gray.std() < 4.:
+                return None
+            anchor = gray
+            shifts.append([0., 0.])
+            continue
+        (dx, dy), response = cv2.phaseCorrelate(anchor, gray)
+        if not response > .65 or max(abs(dx)/w, abs(dy)/h) > .25:
+            return None
+        dx, dy = round(dx), round(dy)
+        transform = np.float32([[1,0,dx], [0,1,dy]])
+        predicted = cv2.warpAffine(anchor, transform, (w,h), borderMode=cv2.BORDER_REFLECT)
+        error = abs(predicted-gray)
+        if error.mean() > 2.5 or (error > 18).mean() > .012:
+            return None
+        shifts.append([dx/scale, dy/scale])
+        if max(abs(dx), abs(dy)) < .02*min(w,h):
+            continue
+        flat = cv2.warpAffine(anchor, transform, (w,h), borderMode=cv2.BORDER_REPLICATE)
+        independent = abs(predicted-flat) > 22
+        if independent.sum() >= max(96, .0005*w*h):
+            border_errors.append(float(error[independent].mean()))
+    if len(border_errors) < 4 or max(border_errors) > 12.:
+        return None
+    # FBX and VMD have a centred lens. Approximate the pixel translation
+    # at subject depth, then check it against held-out body landmarks.
+    path = np.tile(np.eye(4), (len(K), 1, 1))
+    path[:, :2, 3] = np.asarray(shifts) * depth / K[:, [0,1], [0,1]]
+    return path, dict(method='verified_digital_reframing', verified_step_ranges=[],
+                      verified_border_frames=len(border_errors), max_border_luma_error=max(border_errors),
+                      reference_depth_m=float(depth),
+                      matched_displacement_px=float(np.linalg.norm(shifts, axis=1).max()))
+
+
 def _turn(reference, current, matcher):
     """Fit a rotation with alternate landmarks, then check unused background rays."""
     import cv2
@@ -47,11 +107,12 @@ def _result(path, errors, method):
                       verified_step_ranges=[])
 
 
-def _tracked_pivot(capture, first, boxes, K, check):
+def _tracked_pivot(capture, first, boxes, K, check, *, shift_depth=None):
     """Track sparse or repetitive scenery directly from the first frame.
 
     Use the last estimate only to initialize the search. Always fit to the
-    reference image to avoid integrating frame-to-frame drift.
+    reference image to avoid integrating frame-to-frame drift. When a
+    reference depth is supplied, test a pure image shift instead of a turn.
     """
     import cv2
     from scipy.spatial.transform import Rotation
@@ -93,6 +154,17 @@ def _tracked_pivot(capture, first, boxes, K, check):
             return None
         order = ids[np.argsort(source[ids, np.argmax(extent)])]
         train, test = order[::2], order[1::2]
+        if shift_depth is not None:
+            if len(ids) < 24 or extent.min() < .35:
+                return None
+            shift = np.median(dest[train]-source[train], axis=0)
+            guess = source + shift
+            residual = np.linalg.norm(guess[test]-dest[test], axis=1)/scale
+            if np.percentile(residual, 90) > .9 or np.median(residual) > .45:
+                return None
+            path[i, :2, 3] = shift * shift_depth / lens[[0,1], [0,1]]
+            errors.append(residual)
+            continue
         rotation = Rotation.align_vectors(_rays(dest[train], lens), rays[train])[0].as_matrix()
         pred = rays @ rotation.T @ lens.T
         if (pred[:, 2] <= 0.).any():
@@ -103,7 +175,26 @@ def _tracked_pivot(capture, first, boxes, K, check):
             return None
         path[i, :3, :3] = rotation
         errors.append(residual)
-    return _result(path, errors, 'fixed_pivot_bidirectional_tracks')
+    if shift_depth is None:
+        return _result(path, errors, 'fixed_pivot_bidirectional_tracks')
+    pixels = path[:, :2, 3] * K[:, [0,1], [0,1]] / shift_depth
+    distance = np.linalg.norm(pixels, axis=1)
+    if np.count_nonzero(distance > .02*min(h,w)/scale) < 4:
+        return None
+    path, report = _result(path, errors, 'background_image_shift')
+    report.update(reference_depth_m=float(shift_depth), matched_displacement_px=float(distance.max()))
+    return path, report
+
+
+def background_shift_path(capture, first, boxes, K, points, check):
+    """Approximate an independently tracked 2D shift at the actor's depth."""
+    if not 16 <= len(K) <= 300 or not np.allclose(K, K[0]) or not np.isfinite(boxes).all():
+        return None
+    depths = np.median(points[:, [5,6,9,10], 2], axis=1)
+    depth = np.median(depths)
+    if not np.isfinite(depths).all() or depth <= .1 or np.ptp(depths) > .12*depth:
+        return None
+    return _tracked_pivot(capture, first, boxes, K, check, shift_depth=depth)
 
 
 def pivot_path(capture, first, boxes, K, pictures, sampled, detector, matcher, check):

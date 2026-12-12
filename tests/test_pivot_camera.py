@@ -6,11 +6,74 @@ from scipy.spatial.transform import Rotation
 
 from flowhmr.multishot.alignment import MH
 from flowhmr.multishot.camera import Camera, project
-from flowhmr.multishot.pivot_camera import _tracked_pivot, _turn
+from flowhmr.multishot.pivot_camera import _tracked_pivot, _turn, background_shift_path, reframed_path
 from flowhmr.multishot.quality import camera_quality, projection_check
 
 
 class PivotCameraTest(TestCase):
+    def test_background_shift_ignores_foreground_and_rejects_parallax(self):
+        class Capture:
+            def set(self, prop, value):
+                self.i = value
+                return True
+
+            def read(self):
+                self.i += 1
+                return True, frames[self.i-1]
+
+        rng = np.random.default_rng(2026)
+        bg = cv2.GaussianBlur(rng.integers(0,256,(240,320,3),dtype=np.uint8), (5,5), 0)
+        lens = np.tile([[400.,0.,160.],[0.,400.,120.],[0.,0.,1.]], (24,1,1))
+        boxes = np.tile([116.,32.,204.,224.], (24,1))
+        points = np.full((24,70,3), 4.)
+
+        def solve():
+            return background_shift_path(Capture(), 0, boxes, lens, points, lambda: None)
+
+        for mode in ('static','parallax','shift'):
+            frames = []
+            for i in range(24):
+                delta = 0 if mode == 'static' else -i
+                frame = np.roll(bg, delta, axis=0)
+                if mode == 'parallax':
+                    frame[:,:120] = np.roll(bg[:,:120], delta//2, axis=0)
+                cv2.rectangle(frame, (120,35+i), (200,220), (15,5,25), -1)
+                frames.append(frame)
+            if mode != 'shift':
+                self.assertIsNone(solve())
+                continue
+            path, report = solve()
+            self.assertEqual(report['heldout_views'], 23)
+            np.testing.assert_allclose(path[:,1,3], -np.arange(24)*.01, atol=.001)
+            points[10,:,2] = 2.
+            self.assertIsNone(solve())
+
+    def test_reframing_requires_evidence_outside_the_original_field(self):
+        class Capture:
+            def set(self, prop, value):
+                self.i = value
+                return True
+
+            def read(self):
+                self.i += 1
+                return True, frames[self.i-1]
+
+        image = np.full((240,320,3), 185, np.uint8)
+        cv2.rectangle(image, (110,46), (206,229), (95,81,78), -1)
+        cv2.circle(image, (160,100), 26, (220,140,110), -1)
+        lens = np.tile([[400.,0.,160.],[0.,400.,120.],[0.,0.,1.]], (24,1,1))
+        points = np.full((24,70,3), 4.)
+        dy = np.rint(34*np.sin(np.arange(24)*np.pi/23))
+        for border in [cv2.BORDER_REPLICATE, cv2.BORDER_REFLECT]:
+            frames = [cv2.warpAffine(image, np.float32([[1,0,0],[0,1,-v]]), (320,240), borderMode=border)
+                      for v in dy]
+            result = reframed_path(Capture(), 0, lens, points, lambda: None)
+            if border == cv2.BORDER_REPLICATE:
+                self.assertIsNone(result)
+            else:
+                self.assertIsNotNone(result)
+                np.testing.assert_allclose(result[0][:,1,3], -dy*.01, atol=.011)
+
     def setUp(self):
         rng = np.random.default_rng(510)
         self.features = rng.normal(size=(120, 32)).astype(np.float32)

@@ -6,16 +6,17 @@ from scipy.signal import find_peaks
 from flowhmr.multishot.timeline import intervals
 
 
-def fixed_background(video, first, boxes, K, start, peak, end, check):
+def fixed_background(video, first, boxes, K, start, peak, end, check, *, allow_plain=False):
     """Require stationary landmarks outside the subject before, during and after flight."""
     import cv2
-    from flowhmr.multishot.background_camera import _features, _matches
+    from flowhmr.multishot.background_camera import _background_view, _features, _matches
 
     capture = cv2.VideoCapture(str(video))
     try:
         detector = cv2.SIFT_create(nfeatures=600, contrastThreshold=.018)
         matcher = cv2.BFMatcher(cv2.NORM_L2)
         samples = {start, (start+peak)//2, peak, (peak+end)//2, end}
+        plain = []
         if not capture.set(cv2.CAP_PROP_POS_FRAMES, int(first+start)):
             return False
         for i in range(start, end+1):
@@ -27,6 +28,16 @@ def fixed_background(video, first, boxes, K, start, peak, end, check):
             ok, image = capture.retrieve()
             if not ok:
                 return False
+            if allow_plain:
+                # An almost uniform background has no usable tracking features.
+                # Distinguish it from a failed match, moving scenery or a cut.
+                gray, mask, _, _ = _background_view(image, boxes[i], K[i])
+                outside = gray[(mask > 0)]
+                if len(outside) >= .35 * gray.size and outside.std() <= 2.:
+                    plain.append(float(outside.mean()))
+                    continue
+                if plain:
+                    return False
             feature = _features(image, boxes[i], K[i], detector)
             if feature is None:
                 return False
@@ -41,6 +52,8 @@ def fixed_background(video, first, boxes, K, start, peak, end, check):
             if (stable.sum() < 20 or stable.mean() < .65
                     or np.min(np.ptp(positions[stable], axis=0) / anchor[3][::-1]) < .2):
                 return False
+        if plain:
+            return 'plain' if len(plain) == len(samples) and np.ptp(plain) <= 2. else False
         return True
     except cv2.error:
         return False
@@ -48,7 +61,7 @@ def fixed_background(video, first, boxes, K, start, peak, end, check):
         capture.release()
 
 
-def _flight_supported(clearance, motion, crop_error, arc, height):
+def _flight_supported(clearance, motion, crop_error, arc, height, *, braced=False):
     """Reject steps and check extra cues for low hops or briefly hidden shoes."""
     error = np.percentile(abs(clearance - height*arc), 80)
     if height < .065 or error > max(.025, .14*height):
@@ -72,9 +85,28 @@ def _flight_supported(clearance, motion, crop_error, arc, height):
         # The bottom edge can stop at a stationary foreground object. Its
         # separation from the soles then narrows at the top of the jump.
         hidden = crop_error < -.06
-        if (height < .14 or crop_error.min() < -.28 or crop_error.max() > .14
-                or hidden[:3].any() or hidden[-3:].any() or len(intervals(hidden)) != 1
+        # With a longer occlusion require both a takeoff crouch and landing
+        # compression, plus close agreement with the visible upper body.
+        extended = hidden[:3].any() or hidden[-3:].any() or crop_error.min() < -.28
+        if extended and (not braced or crop_error.min() < -.46 or
+                         np.percentile(abs(motion[:, :2]-height*arc[:, None]), 85) > .03):
+            return False
+        if (height < .14 or crop_error.max() > .14
+                or hidden[:2].any() or hidden[-2:].any() or len(intervals(hidden)) != 1
                 or not hidden[len(arc)//2] or np.ptp((clearance-crop_error)[hidden]) > .04):
+            return False
+    return True
+
+
+def _braced(tracked, soles, metres, start, end, lo, hi):
+    """Look for hip compression relative to planted feet on both sides."""
+    if start-lo < 6 or hi-end <= 6:
+        return False
+    for anchor, direction in ((start, -1), (end, 1)):
+        ids = anchor + direction*np.arange(7)
+        feet = soles[ids]
+        hips = (tracked[ids, 1] - feet) * metres
+        if np.ptp(feet)*metres > .04 or hips[0] - np.partition(hips[1:], 1)[1] < .035:
             return False
     return True
 
@@ -110,7 +142,7 @@ def _runs(usable, shots):
             yield start+lo, start+hi
 
 
-def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary, *, shots=None):
+def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary, *, shots=None, evidence=None):
     """Return only the vertical displacement missing from the generated pose.
 
     Fit a flight arc to the common residual of shoulders, hips and the lower
@@ -175,7 +207,9 @@ def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary, *, 
                 continue
             rise = np.median(clearance[middle]/arc[middle])
             crop_error = (soles[sl] + boxes[sl, 3]) * metres
-            if not _flight_supported(clearance, motion, crop_error, arc, rise):
+            braced = (_braced(tracked, soles, metres, start, end, lo, hi)
+                      and observed[start-6:start].all() and observed[end+1:end+7].all())
+            if not _flight_supported(clearance, motion, crop_error, arc, rise, braced=braced):
                 continue
 
             pose = joints[window]
@@ -190,7 +224,17 @@ def jump_lift(points, K, boxes, observed, joints, image_size_hw, stationary, *, 
             # height. Keep the stricter trajectory checks for these cases.
             if height > .8 or (rise >= .10 and height < .06):
                 continue
-            if stationary(start, peak, end):
+            background = stationary(start, peak, end)
+            if background == 'plain':
+                ballistic = 9.81/8*((end-start)/30)**2
+                if (not braced or not observed[sl].all() or np.ptp(z) > .08*np.median(z)
+                        or not .8*ballistic <= rise <= 1.2*ballistic
+                        or np.max(abs(crop_error)) > .08
+                        or np.percentile(abs(motion-rise*arc[:, None]), 90) > .035):
+                    continue
+                if evidence is not None:
+                    evidence.setdefault('assumed_static_ranges', []).append([int(start), int(end+1)])
+            if background:
                 lift[sl] = arc * height
     return lift
 

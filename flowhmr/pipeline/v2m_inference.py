@@ -1338,6 +1338,10 @@ class V2MInferenceEngine:
                         shots=result.shots, appearances=appearances,
                     )
                     if person_selector is not None:
+                        if len(result.shots) == 1 and len(result.tracks) == len(candidates) == 2:
+                            from flowhmr.utils.track_fragments import propose_short_gap
+                            result.edited_track = propose_short_gap(
+                                working_video, candidates, result.scanned_range, check)
                         _pcb(StageName.DETECTION, 70, "Waiting for person selection")
                         default_pos = offered.index(track_idx)
                         chosen = person_selector(result, candidates, default_pos)
@@ -1774,12 +1778,14 @@ class V2MInferenceEngine:
             output = smooth_motion(output, smoothing_frames)
             print(f"  [gen] smoothing sigma={smoothing_frames:g} frames")
 
+        support = None
         if static_camera and record_observations and T >= 9:
             from flowhmr.utils.jump_recovery import JointWindows, apply_lift, fixed_background, jump_lift, landing_offsets
+            from flowhmr.utils.support_motion import place_support, support_offsets
 
             def stationary(start, peak, end):
                 return fixed_background(working_video, s, bbox_track, camera_result.K, start, peak, end,
-                                        cancel_check or (lambda: None))
+                                        cancel_check or (lambda: None), allow_plain=not edited_track and shared_camera is None)
 
             @torch.no_grad()
             def evaluate_joints(block):
@@ -1790,12 +1796,18 @@ class V2MInferenceEngine:
                 return positions[0].float().cpu().numpy()
 
             joints = JointWindows(T, evaluate_joints)
+            evidence = {}
+            hw = (video_meta.height, video_meta.width)
             lift = jump_lift(points, camera_result.K, bbox_track, observed, joints,
-                             (video_meta.height, video_meta.width), stationary, shots=shots)
+                             hw, stationary, shots=shots, evidence=evidence)
+            if not edited_track and shared_camera is None and not evidence:
+                support = support_offsets(points, camera_result.K, bbox_track, observed, joints, lift, stationary, hw)
+                if support is not None:
+                    _details(support_motion=dict(displacement_m=np.ptp(support, axis=0).tolist()))
             if lift.any():
-                travel = None if edited_track else landing_offsets(lift, points, observed, joints)
+                travel = None if edited_track or evidence or support is not None else landing_offsets(lift, points, observed, joints)
                 output = apply_lift(output, lift, travel)
-                correction = dict(frames=int((lift > 0).sum()), peak_correction_m=float(lift.max()))
+                correction = dict(frames=int((lift > 0).sum()), peak_correction_m=float(lift.max()), **evidence)
                 if travel is not None and travel.any():
                     correction['lateral_correction_m'] = float(np.linalg.norm(travel, axis=1).max())
                 _details(jump_recovery=correction)
@@ -1817,6 +1829,8 @@ class V2MInferenceEngine:
             floor_y = first_verts[:, :, 1].min(dim=-1)[0]
             origin_output["trans"][:, :, 1] -= floor_y[:, None]
 
+        if support is not None:
+            origin_output = place_support(origin_output, support)
         save_fbx(origin_output, length=T, output_path=origin_fbx_path,
                  save_npz=True, export_mesh=True, smpl_model_path=self.smpl_model_path,
                  body_reference=self.body_reference)
@@ -1826,6 +1840,8 @@ class V2MInferenceEngine:
         if self.postprocess is not None:
             _pcb(StageName.GENERATION, 75, "正在修正脚底接触")
             final_output = self.postprocess.run(output, cancel_check=cancel_check)
+            if support is not None:
+                final_output = place_support(final_output, support)
         if hamer:
             _pcb(StageName.GENERATION, 100, "动作生成完成")
             _pcb(StageName.HAMER, 0, "正在筛选手部关键帧")

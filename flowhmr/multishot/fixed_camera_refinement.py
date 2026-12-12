@@ -178,9 +178,26 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
             if (visible[sl][:, _TORSO].sum(1) >= 3).sum() < 16:
                 continue
             compared = seen & camera.camera_valid[sl]
+            moderate = False
             if compared.sum() >= .9 * seen.sum():
-                if _summary(original_errors[sl], span[sl], compared)['p90_fraction'] < .12:
+                p90 = _summary(original_errors[sl], span[sl], compared)['p90_fraction']
+                if p90 < .08:
                     continue
+                moderate = p90 < .12
+            # Even a small image shift can corrupt an otherwise good fit.
+            # Require independent, frame-by-frame background measurements.
+            # Do not start the expensive moving-camera solver on this basis.
+            if camera.camera_valid[sl].all() and eligible[sl].all():
+                from .pivot_camera import background_shift_path
+                try:
+                    shifted = background_shift_path(cap, camera.track_start+a, boxes[sl], K[sl], points[sl], check)
+                except (ValueError, cv2.error):
+                    shifted = None
+                if shifted is not None:
+                    proposal_rt[sl], candidates[shot['id']] = shifted
+                    continue
+            if moderate:
+                continue
             sampled = np.unique(np.linspace(a,b-1,min(15,b-a)).round().astype(int))
             pictures = []
             for frame in sampled:
@@ -193,6 +210,14 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
             threshold = .010 * np.hypot(*hw)
             displacement = _background_shift(pictures, matcher, threshold)
             if displacement < threshold:
+                if camera.camera_valid[sl].all() and eligible[sl].all():
+                    from .pivot_camera import reframed_path
+                    try:
+                        reframed = reframed_path(cap, camera.track_start+a, K[sl], points[sl], check)
+                    except (ValueError, cv2.error):
+                        reframed = None
+                    if reframed is not None:
+                        proposal_rt[sl], candidates[shot['id']] = reframed
                 continue
             notify(f'反求镜头 {shot["id"]+1} 的推拉与转向', 96)
             background = None

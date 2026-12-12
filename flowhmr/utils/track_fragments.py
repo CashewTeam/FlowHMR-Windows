@@ -300,13 +300,48 @@ def propose_edited_track(video, candidates, frame_range, check, *, shots, appear
     return candidate
 
 
-def _matching_clothing(video, candidate, check):
+def propose_short_gap(video, candidates, frame_range, check):
+    """Offer a manual join when one track is lost and reacquired in one shot.
+
+    Never use a colour match alone to change an unattended selection. Only
+    two non-overlapping detections covering the whole shot are eligible.
+    """
+    if len(candidates) != 2:
+        return None
+    try:
+        joined = join_candidates(candidates, [0, 1], frame_range)
+    except TrackJoinError:
+        return None
+    left, right = sorted(candidates, key=lambda row: row['start'])
+    if (min(len(left['frames']), len(right['frames'])) < 12 or right['start']-left['end'] > 10 or
+            np.max(np.diff(joined['observed_frames'])) > 10):
+        return None
+    if left.get('sam2_object_ids') and right.get('sam2_object_ids'):
+        if set(left['sam2_object_ids']).isdisjoint(right['sam2_object_ids']):
+            return None
+    ends = np.array([np.median(left['boxes'][-3:], axis=0), np.median(right['boxes'][:3], axis=0)])
+    sizes = ends[:, 2:]-ends[:, :2]
+    centers = ends[:, :2] + sizes*.5
+    if (np.any(sizes.min(0) < .65*sizes.max(0)) or
+            np.linalg.norm(centers[1]-centers[0]) > .32*np.linalg.norm(sizes.mean(0))):
+        return None
+    offset = int(joined['observed_frames'][0] > joined['frames'][0])
+    count = len(joined['observed_frames'])
+    sample = dict(frames=joined['observed_frames'], boxes=joined['boxes'][offset:offset+count],
+                  cut_handoffs=[right['start']])
+    if _matching_clothing(video, sample, check, same_shot=True):
+        return joined
+    return None
+
+
+def _matching_clothing(video, candidate, check, *, same_shot=False):
     import cv2
 
     frames = np.asarray(candidate["frames"])
     boxes = np.asarray(candidate["boxes"])
     cap = cv2.VideoCapture(str(video))
     distances = []
+    patches = {}
 
     def histogram(indices):
         samples = []
@@ -323,7 +358,16 @@ def _matching_clothing(video, candidate, check):
             if x2-x1 < 8 or y2-y1 < 8:
                 continue
             colors = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2LAB)
-            hist = cv2.calcHist([colors], [1, 2], None, [12, 12], [64, 192, 64, 192])
+            if same_shot:
+                # Within a single shot, also distinguish light and dark
+                # garments that share the same chroma.
+                from scipy.ndimage import gaussian_filter
+                hist = cv2.calcHist([colors], [0,1,2], None, [8,12,12], [0,256]*3)
+                # A changing viewing angle moves shaded cloth across bin edges.
+                hist = gaussian_filter(hist, sigma=.6).reshape(-1,1)
+                patches[index] = cv2.resize(image[y1:y2, x1:x2], (64,96), interpolation=cv2.INTER_AREA)[:,4:-4]
+            else:
+                hist = cv2.calcHist([colors], [1, 2], None, [12, 12], [64, 192, 64, 192])
             if hist.sum():
                 samples.append(hist/hist.sum())
         return np.mean(samples, axis=0) if len(samples) >= 2 else None
@@ -336,8 +380,25 @@ def _matching_clothing(video, candidate, check):
             if left is None or right is None:
                 return False
             distances.append(cv2.compareHist(left, right, cv2.HISTCMP_BHATTACHARYYA))
+    except cv2.error:
+        return False
     finally:
         cap.release()
     # A geometrically possible handoff is only a suggestion without matching
     # visual evidence. These are normalized color distances, not confidence.
+    if same_shot:
+        # For a single short loss, compare the spatial arrangement of the
+        # torso at the two nearest detections as well as the five-frame
+        # histograms. Reject strong disagreement even for similar palettes.
+        if len(distances) != 1 or distances[0] > .36 or i-1 not in patches or i not in patches:
+            return False
+        a, b = patches[i-1], patches[i]
+        if min(a.std(axis=(0,1)).max(), b.std(axis=(0,1)).max()) < 15.:
+            return False
+        similarity = cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0,0]
+        if similarity < .15:
+            return False
+        if similarity >= .94 and cv2.absdiff(a, b).mean() < 10.:
+            return True
+        return distances[0] <= .22
     return bool(distances and max(distances) <= .50 and np.median(distances) <= .36)
