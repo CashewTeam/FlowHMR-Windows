@@ -1,5 +1,5 @@
 import { appError } from "./i18n.js";
-import { normalizePoseOffsets } from "./pose-offsets.js";
+import { normalizePoseOffsets, normalizePmxThumbOffsets, PMX_BASELINE_VERSION } from "./pose-offsets.js";
 import { BODY_REQUIRED, CHAINS, normalizeRetargetProfile, profileIssue } from "./retarget-profile.js";
 
 const ikSlots = Object.keys(CHAINS);
@@ -19,7 +19,7 @@ function stockOffsets(family, nativeIk) {
   return normalizePoseOffsets({
     ikMode:family==="pmx" && nativeIk ? "ik" : "fk",
     mirror:true,
-    pmxBaselineVersion:family==="pmx" ? 1 : undefined,
+    pmxBaselineVersion:family==="pmx" ? PMX_BASELINE_VERSION : undefined,
     vrmBaselineVersion:family==="vrm" ? 1 : undefined,
   });
 }
@@ -86,7 +86,7 @@ export function makeRetargetPreset({ name, kind, builtin, profile, offsets, skel
   return { version:1, id, name, kind, builtin:builtin ?? null, ...binding, offsets:pose };
 }
 
-export function reusablePresets(records, { kind, bones, skeleton, builtin, native }) {
+export function reusablePresets(records, { kind, bones, skeleton, builtin, native, shortThumbs = [] }) {
   const results = [];
   for (const preset of Object.values(records ?? {})) {
     if (preset?.version !== 1 || preset.kind !== kind || !Array.isArray(preset.links) || preset.links.length !== 52 ||
@@ -97,7 +97,15 @@ export function reusablePresets(records, { kind, bones, skeleton, builtin, nativ
     const automaticPmxRoot = preset.builtin === "pmx";
     const map = preset.links.map(find), root = automaticPmxRoot ? (native?.root ?? -1) : find(preset.root);
     const ik = keys(Object.fromEntries(ikSlots.map((key) => [key, find(preset.ik[key])])));
-    const edits=preset.offsets.boneOffsets;
+    const offsets = automaticPmxRoot ? normalizePmxThumbOffsets(preset.offsets, shortThumbs) : preset.offsets;
+    if (automaticPmxRoot && preset.offsets.pmxBaselineVersion !== PMX_BASELINE_VERSION) {
+      for (const j of shortThumbs) {
+        if (preset.links[j] && !preset.links[j+2] && map[j] === native?.map[j+1] && map[j+1] === native?.map[j+2]) {
+          [map[j], map[j+1], map[j+2]] = [-1, map[j], map[j+1]];
+        }
+      }
+    }
+    const edits=offsets.boneOffsets;
     const edited = new Set([...Object.keys(edits?.rotations ?? {}),...Object.keys(edits?.translations ?? {})].map(Number));
     const available = (path) => !path || skeleton.unique.has(path);
     if (BODY_REQUIRED.some((j) => map[j] < 0) || [...edited].some((j)=>map[j]<0) ||
@@ -108,7 +116,7 @@ export function reusablePresets(records, { kind, bones, skeleton, builtin, nativ
     if ((!preset.builtin && profileIssue(profile, bones, kind)) ||
         Object.keys(profile.translations).some((j) => !bones[map[j]]?.movable)) continue;
     const bound = preset.builtin ? { ...profile, map:native.map } : profile;
-    results.push({ preset, profile:bound, offsets: normalizePoseOffsets({ ...preset.offsets,
+    results.push({ preset, profile:bound, offsets: normalizePoseOffsets({ ...offsets,
       boneOffsets:preset.builtin ? bound : null, retarget:preset.builtin ? null : bound }) });
   }
   return results.sort((a,b) => a.preset.name.localeCompare(b.preset.name) || a.preset.id.localeCompare(b.preset.id));
@@ -141,7 +149,8 @@ export function builtinPresetChoice(family, metadata, override) {
     if (matched) return { profile:matched.profile,offsets:matched.offsets,useNative:false };
     return { ...stock(factory), skippedOverride:true };
   }
-  const offsets=normalizePoseOffsets({ ...factory,...override.offsets,retarget:null });
+  const saved = family === "pmx" ? normalizePmxThumbOffsets(override.offsets, metadata.shortThumbs) : override.offsets;
+  const offsets=normalizePoseOffsets({ ...factory,...saved,retarget:null });
   // Different models in the same family can omit optional fingers or
   // disallow translations on a standard bone.
   const corrections=offsets.boneOffsets;

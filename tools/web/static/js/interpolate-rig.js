@@ -9,6 +9,8 @@ export function interpolateRig(rig, root, frames) {
   const a = nodes.map(() => [new Vector3(), new Quaternion(), new Vector3()]);
   const b = nodes.map(() => [new Vector3(), new Quaternion(), new Vector3()]);
   let lower = -1, upper = -1, mixed = false;
+  let fingers = rig.fingerPlayback;
+  let baselineA, baselineB;
   function readPose(dest) {
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i], [p, q, s] = dest[i];
@@ -63,13 +65,26 @@ export function interpolateRig(rig, root, frames) {
         if (mixed) writePose(b, b, 0);
         mixed = false;
         lower = upper = -1;
+        // Only build surface probes for fractional playback. Integer frames
+        // and export samplers never pay for or inherit a contact adjustment.
+        if (fingers === undefined) fingers = rig.createFingerPlayback?.() ?? null;
+        if (fingers && !baselineA) {
+          baselineA = fingers.baseline.slice();
+          baselineB = fingers.baseline.slice();
+        }
         if (!rig.apply(lo)) return false;
         readPose(a);
+        if (fingers) baselineA.set(fingers.baseline);
         if (!rig.apply(hi)) return false;
         readPose(b);
+        if (fingers) {
+          baselineB.set(fingers.baseline);
+          fingers.prepare(baselineA, baselineB, weight => writePose(a, b, weight));
+        }
         lower = lo; upper = hi;
       }
       writePose(a, b, t);
+      fingers?.apply(t);
       mixed = true;
       return true;
     },

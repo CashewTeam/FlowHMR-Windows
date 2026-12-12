@@ -3,7 +3,7 @@ import { normalizeBoneOffsets, normalizeRetargetProfile } from "./retarget-profi
 
 export const ROTATION_LIMIT = 180;
 export const TRANSLATION_LIMIT = 5;
-export const PMX_BASELINE_VERSION = 1;
+export const PMX_BASELINE_VERSION = 2;
 const VRM_BASELINE_VERSION = 1;
 const DEG = Math.PI / 180;
 const NECK_JOINT = 12;
@@ -26,12 +26,30 @@ export function normalizePoseOffsets(settings) {
   const pose = { rotations, mirror: settings?.mirror === true, ikMode: settings?.ikMode === "ik" ? "ik" : "fk",
     rootRotation: triple(settings?.rootRotation, ROTATION_LIMIT),
     rootTranslation: triple(settings?.rootTranslation, TRANSLATION_LIMIT) };
-  if (settings?.pmxBaselineVersion === PMX_BASELINE_VERSION) pose.pmxBaselineVersion = PMX_BASELINE_VERSION;
+  if ([1, PMX_BASELINE_VERSION].includes(settings?.pmxBaselineVersion)) pose.pmxBaselineVersion = settings.pmxBaselineVersion;
   if (settings?.vrmBaselineVersion === VRM_BASELINE_VERSION) pose.vrmBaselineVersion = VRM_BASELINE_VERSION;
   const profile = normalizeRetargetProfile(settings?.retarget);
   if (profile) pose.retarget = profile;
   const boneOffsets = normalizeBoneOffsets(settings?.boneOffsets);
   if (Object.keys(boneOffsets.rotations).length || Object.keys(boneOffsets.translations).length) pose.boneOffsets = boneOffsets;
+  return pose;
+}
+
+// PMX thumbs named 1/2 used to occupy the first two slots. Keep saved
+// adjustments on those physical bones, without remapping explicit bindings.
+export function normalizePmxThumbOffsets(settings, shortThumbs = []) {
+  const pose = normalizePoseOffsets(settings);
+  if (!pose.retarget && pose.boneOffsets && pose.pmxBaselineVersion !== PMX_BASELINE_VERSION) {
+    for (const first of shortThumbs) {
+      for (const edits of [pose.boneOffsets.rotations, pose.boneOffsets.translations]) {
+        for (const j of [first + 1, first]) {
+          if (edits[j]) edits[j + 1] = edits[j];
+          delete edits[j];
+        }
+      }
+    }
+  }
+  pose.pmxBaselineVersion = PMX_BASELINE_VERSION;
   return pose;
 }
 

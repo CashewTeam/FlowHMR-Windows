@@ -338,7 +338,8 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
         root:entry.rig.vmd?.rootBoneIndex,ik:entry.rig.nativeControllers}) : null;
       const fallback=pmx ? suggestBodyAliases(bones,suggested,"pmx") : suggested;
       return { kind:asset.kind, bones, skeleton:skeletonPaths(bones), suggested:suggestHandAliases(bones,fallback), native,
-        builtin:builtIn ? builtinFamily(asset) : null, nativeIk:!!entry?.rig.nativeIkAvailable };
+        builtin:builtIn ? builtinFamily(asset) : null, nativeIk:!!entry?.rig.nativeIkAvailable,
+        shortThumbs:entry?.rig.shortThumbs ?? [] };
     } finally { asset.releaseClone(mesh); }
   }
 

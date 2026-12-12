@@ -2,8 +2,9 @@ import { Matrix4, Quaternion, Vector3 } from "three";
 import { canWriteVmdBoneName } from "./pmx-vmd.js";
 import { makeHandPairFit } from "./pmx-hand-fit.js";
 import { makePmxNativeIk } from "./pmx-native-ik.js";
-import { flattenJointCorrections, makePoseOffsets, normalizePoseOffsets, PMX_BASELINE_VERSION } from "./pose-offsets.js";
-import { assertRetargetProfile, customJointEdits, measureProportions, normalizeRetargetProfile, targetSkeleton } from "./retarget-profile.js";
+import { pmxFingerContact, posedFingerContact, fingerPlayback } from "./pmx-finger-contact.js";
+import { flattenJointCorrections, makePoseOffsets, normalizePmxThumbOffsets, PMX_BASELINE_VERSION } from "./pose-offsets.js";
+import { assertRetargetProfile, customJointEdits, descends, measureProportions, normalizeRetargetProfile, targetSkeleton } from "./retarget-profile.js";
 import { appError } from "./i18n.js";
 import { characterHeightScale } from "./paired-camera.js";
 
@@ -19,6 +20,11 @@ const vector = (data) => new Vector3().fromArray(data);
 const quaternion = (data) => new Quaternion().fromArray(data).normalize();
 
 export function mapBones(bones) {
+  return resolveBoneMap(bones).map;
+}
+
+function resolveBoneMap(bones) {
+  const shortThumbs = [];
   const names = new Map();
   // Prefer the PMX bone's actual name over another bone's English alias.
   for (const field of ["name", "nameEn"]) for (const bone of bones) {
@@ -79,7 +85,17 @@ export function mapBones(bones) {
       const [jpNames, enName] = digits[digit];
       const finger = (i) => side(jpNames.map((n) => n + i), [enName + i, "hand" + enName + i]);
       const start = digit === 4 && finger(0) >= 0 ? 0 : 1;
-      for (let i = 0; i < 3; i++) map[22 + s * 15 + digit * 3 + i] = finger(start + i);
+      const first = 22 + s * 15 + digit * 3;
+      for (let i = 0; i < 3; i++) map[first + i] = finger(start + i);
+      // Only a stock Japanese 1/2 chain under the wrist omits the base.
+      if (digit === 4 && start === 1 && map[first + 2] < 0 &&
+          key(bones[map[first]]?.name) === jp + "親指1" && key(bones[map[first+1]]?.name) === jp + "親指2" &&
+          descends(bones, map[first], map[20 + s]) && descends(bones, map[first+1], map[first])) {
+        map[first+2] = map[first+1];
+        map[first+1] = map[first];
+        map[first] = -1;
+        shortThumbs.push(first);
+      }
     }
   }
   const used = new Set();
@@ -87,7 +103,7 @@ export function mapBones(bones) {
     if (used.has(map[i])) map[i] = -1;
     if (map[i] >= 0) used.add(map[i]);
   }
-  return map;
+  return { map, shortThumbs };
 }
 
 function lateralYaw(left, right) {
@@ -497,7 +513,7 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
   boneOrder(parents, grants);
   const manual = normalizeRetargetProfile(poseOffsets?.retarget);
   if (manual) assertRetargetProfile(manual, targetSkeleton({ kind:"pmx", rest }, mesh), "pmx");
-  const stockMap = mapBones(bones);
+  const { map: stockMap, shortThumbs } = resolveBoneMap(bones);
   const map = manual ? manual.map : stockMap;
   const needed = [0, 1, 2, 3, 4, 5, 7, 8, 13, 14, 15, 16, 17, 18, 19, 20, 21];
   if (!manual && needed.some((i) => map[i] < 0)) throw appError("retarget.mapping_required");
@@ -1461,9 +1477,9 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
     return flattenJointCorrections(edits.joints, neutral.joints, settings.retarget ?? settings.boneOffsets);
   }
   function setPoseOffsets(settings) {
-    const pose = normalizePoseOffsets(settings);
+    const pose = normalizePmxThumbOffsets(settings, manual ? [] : shortThumbs);
     pose.ikMode = nativeIk.available && settings?.ikMode !== "fk" ? "ik" : "fk";
-    if (pose.pmxBaselineVersion !== PMX_BASELINE_VERSION) {
+    if (settings?.pmxBaselineVersion !== 1 && settings?.pmxBaselineVersion !== PMX_BASELINE_VERSION) {
       for (const joint of Object.keys(shoulderDefaults)) {
         const saved = pose.rotations[joint];
         if (!saved) continue;
@@ -1474,7 +1490,24 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
         else delete pose.rotations[joint];
       }
     }
-    pose.pmxBaselineVersion = PMX_BASELINE_VERSION;
+    if (!manual && shortThumbs.length && settings?.pmxBaselineVersion !== PMX_BASELINE_VERSION &&
+        [34, 35, 36].some(j => pose.rotations[j])) {
+      // The old shared sliders mirrored around each hand's original bind axes.
+      const current = (j) => {
+        const base = shortThumbs.find(first => first <= j && j <= first + 2);
+        return base == null ? j : j === base + 2 ? -1 : j + 1;
+      };
+      const legacy = makePoseOffsets(j => bindRotation[map[current(j)]],
+        source[16].clone().sub(source[17]).setY(0), { headPitch:0 });
+      const old = {};
+      for (const j of [34,35,36]) {
+        old[j] = pose.rotations[j];
+        delete pose.rotations[j];
+      }
+      legacy.set({ rotations:old });
+      const moved = new Map(Array.from(legacy.joints, ([j,q]) => [current(j),q]));
+      pose.boneOffsets = flattenJointCorrections(moved, new Map(), pose.boneOffsets);
+    }
     const rotations = relativeRotations(pose.rotations);
     edits.set({ ...pose, rotations });
     tweaks = customJointEdits(manual ? pose.retarget ?? manual : pose.boneOffsets, (j) => !!(bones[map[j]]?.pmx.flags & 4));
@@ -1486,8 +1519,19 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
     return mirrored && shoulderAngles(to, mirrored, -1).map((angle) => Number(angle.toFixed(2)));
   }
   const nativeControllers = controllers(nativeIk);
+  function createFingerPlayback() {
+    const contact = pmxFingerContact(mesh, map, bindPosition, bindRotation, meshPosition, meshRotation, scale);
+    if (!contact) return null;
+    const baseline = new Float32Array(JOINTS * 4);
+    const nodes = Array.from(map, (index, j) => {
+      if (j < 22 || index < 0) return null;
+      restLocal[index].toArray(baseline, j * 4);
+      return skin[index];
+    });
+    return fingerPlayback(mesh, nodes, baseline, posedFingerContact(mesh, skin, contact));
+  }
   return { apply, vmd, setPoseOffsets, editableCorrections, nativeIkAvailable: nativeIk.available, nativeControllers, mirrorRotation, matched: map.filter((i) => i >= 0).length,
-    sourceToTarget: Array.from(map), skippedGrants, support, rootMotionScale, proportions,
+    sourceToTarget: Array.from(map), shortThumbs, createFingerPlayback, skippedGrants, support, rootMotionScale, proportions,
     cameraRig: cameraScale && { scale: cameraScale, pelvis: skin[map[0]],
       sampledPelvis: (out) => edits.position(worldPosition[map[0]], offset, worldPosition[map[0]], out) } };
 }

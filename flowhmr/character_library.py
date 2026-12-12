@@ -63,7 +63,7 @@ def _pose(value):
             "rootTranslation": triple(value.get("rootTranslation"), 5)}
     for key in ("pmxBaselineVersion", "vrmBaselineVersion"):
         baseline = value.get(key)
-        if type(baseline) is int and baseline == 1:
+        if type(baseline) is int and (baseline == 1 or (key == "pmxBaselineVersion" and baseline == 2)):
             pose[key] = baseline
     def offsets(data, name, limit):
         values = data.get(name)
