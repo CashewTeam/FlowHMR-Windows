@@ -47,6 +47,38 @@ def save_shared_inputs(destination, tracks, rt, K, first, last, hw):
         body_references=[t['body_reference'] for t in tracks]))
 
 
+def _scene_path(data, proof):
+    """Read either a global alignment or the already aligned per-shot camera."""
+    if proof.get('version', 1) == 1:
+        rotation, scale, translation = data['world_rotation'], float(data['world_scale']), data['world_translation']
+        rt = transform_camera(data['RT'], rotation, scale, translation)
+        return rt, np.zeros(len(rt), np.int32), dict(
+            world_rotation=rotation.tolist(), world_scale=scale, world_translation=translation.tolist())
+    if proof['version'] != 2 or proof.get('source') != 'per_shot_group_scene_fit':
+        raise ValueError('不支持此多人场景的机位格式，请重新生成场景。')
+
+    # Version 2 stores world-to-camera matrices in the assembled scene's
+    # coordinates. A second transform would move the camera at every cut.
+    rt, ids = data['scene_RT'], data['shot_ids']
+    first = int(data['track_start'])
+    cursor = first
+    for shot in proof['shots']:
+        end = shot['end']
+        if (shot['start'] != cursor or not cursor < end <= first + len(rt)
+                or not np.all(ids[cursor-first:end-first] == shot['shot'])):
+            raise ValueError('多人场景的镜头区间与机位不一致。')
+        cursor = end
+    if cursor != first + len(rt) or data['joints'].shape != (len(rt), 52, 3):
+        raise ValueError('多人场景的镜头或关节时间线不完整。')
+    details = dict(shots=proof['shots'])
+    if 'visible_ranges' in proof:
+        ranges = proof['visible_ranges']
+        if any(not first <= a < b <= cursor for a, b in ranges):
+            raise ValueError('多人场景的人物可见范围与机位不一致。')
+        details['visible_ranges'] = ranges
+    return rt, ids, details
+
+
 def build_shared_camera(destination, *, check=lambda: None, notify=lambda message, progress: None,
                         preserve_previous=False):
     from .runtime import digest, publish_camera
@@ -58,13 +90,14 @@ def build_shared_camera(destination, *, check=lambda: None, notify=lambda messag
         raise ValueError('多人场景已变化，需要重新保存共同相机坐标。')
     notify('恢复多人场景的共同机位', 75)
     with np.load(folder / 'shared-frame.npz', allow_pickle=False) as z:
-        rt = transform_camera(z['RT'], z['world_rotation'], float(z['world_scale']), z['world_translation'])
-        camera = Camera(rt, z['K'], z['camera_valid'], np.zeros(len(rt), np.int32),
-                        z['image_size_hw'], int(z['track_start']))
+        try:
+            rt, ids, details = _scene_path(z, proof)
+            camera = Camera(rt, z['K'], z['camera_valid'], ids, z['image_size_hw'], int(z['track_start']))
+        except (KeyError, IndexError, TypeError) as error:
+            raise ValueError('多人场景机位资料不完整，请重新生成场景。') from error
         report = dict(version=1, source=proof, motion_sha256=proof['motion_sha256'],
                       motion_changed=False, generation_calls=0,
-                      shared_world=True, world_rotation=z['world_rotation'].tolist(),
-                      world_scale=float(z['world_scale']), world_translation=z['world_translation'].tolist(),
+                      shared_world=True, **details,
                       labels=['shared_scene'], physical_calibration_guaranteed=False,
                       character_scale_policy='first_selected_character; one shared camera for all people')
     check()
