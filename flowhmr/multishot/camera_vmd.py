@@ -98,10 +98,12 @@ def export_camera_vmd(camera, joints, path, *, source_body_visible=None):
     rt, K, targets, distance, angles, report = approximate(camera, joints, source_body_visible=source_body_visible)
     # mmd_tools creates a YXZ parent plus a child camera rotated +90 degrees X.
     # The importer maps VMD xyz to Blender xzy without changing signs.
-    rotation = np.tile(np.eye(3), (len(camera.RT), 1, 1))
-    rotation[camera.camera_valid] = TO_BLENDER @ camera.RT[camera.camera_valid, :3, :3].transpose(0, 2, 1) @ np.diag([1., -1., -1.])
+    # Gaps have no VMD keys. Their identity placeholders would become
+    # singular rotations after converting to the parent coordinate system.
+    rotation = TO_BLENDER @ camera.RT[camera.camera_valid, :3, :3].transpose(0, 2, 1) @ np.diag([1., -1., -1.])
     parent = rotation @ Rotation.from_euler('x', -90, degrees=True).as_matrix()
-    euler_yxz = Rotation.from_matrix(parent).as_euler('yxz')
+    euler_yxz = np.zeros((len(camera.RT), 3))
+    euler_yxz[camera.camera_valid] = Rotation.from_matrix(parent).as_euler('yxz')
     # Unwrap within each shot only; never smooth a cut.
     for a, b in intervals(camera.camera_valid):
         cuts = np.r_[a, np.flatnonzero(np.diff(camera.shot_ids[a:b])) + a + 1, b]

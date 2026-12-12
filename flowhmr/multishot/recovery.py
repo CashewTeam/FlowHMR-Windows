@@ -25,11 +25,11 @@ class CameraCancelled(Exception):
     pass
 
 
-def _fragment_errors(result, observed_frames):
+def _fragment_errors(result, observed_frames, *, stride=1):
     inside = result['inside']
     points = result['observed_uv']
     distance = np.linalg.norm(result['projected_uv'] - points, axis=-1)
-    split = np.flatnonzero(np.diff(observed_frames) > 1) + 1
+    split = np.flatnonzero(np.diff(observed_frames) > stride) + 1
     fragments = []
     for indices in np.split(np.arange(len(inside)), split):
         seen = inside[indices]
@@ -79,6 +79,65 @@ def _short_unreliable_observations(fragments, observed_frames):
         if len(before) and len(after) and (len(before) < 8 or len(after) < 8):
             return []
     return bad
+
+
+def _balanced_fixed_fit(data, frames, original, scale, options, continuity):
+    """Retry a long static shot whose longest detection run dominates the fit.
+
+    Give each stable run at most four seconds of training samples. Require a
+    single camera for the whole shot, including the validation frames. Never
+    compensate for motion drift by translating the camera at a dropout.
+    """
+    rt, K, points, joints, up, facing = data
+    if (len(frames) < 300 or np.max(np.diff(frames)) > 10
+            or not np.allclose(rt, rt[0], rtol=0, atol=1e-7) or not np.allclose(K, K[0])):
+        return None
+    runs = np.split(np.arange(len(frames)), np.flatnonzero(np.diff(frames) > 1)+1)
+    stable = [run for run in runs if len(run) >= 24]
+    if len(stable) < 2 or max(map(len, stable)) <= 240:
+        return None
+    training = np.concatenate([run[::2][np.linspace(0, len(run[::2])-1, min(120, len(run[::2])), dtype=int)]
+                               for run in stable])
+    try:
+        fit = fit_shot(rt[training], K[training], points[training], joints[training],
+                       up, facing, scale, **options)
+    except (ValueError, np.linalg.LinAlgError):
+        return None
+    path = transform_camera(rt, fit['world_rotation'], fit['world_scale'], fit['world_translation'])
+    projected, depth = project(path, K, joints)
+    inside, target = original['inside'], original['observed_uv']
+    if (depth[inside] <= .05).any() or not np.isfinite(projected[inside]).all():
+        return None
+    fit.update(RT=path, projected_uv=projected, inside=inside, observed_uv=target)
+    fragments = _fragment_errors(fit, frames)
+    bad = [f['source_frames'] for f in fragments if f['median_error_fraction'] > MAX_FRAGMENT_MEDIAN_ERROR_FRACTION]
+    if bad:
+        if not _short_unreliable_observations(fragments, frames) or continuity is None:
+            return None
+        if any(not continuity[a:b].all() for a,b in bad):
+            return None
+    validation = np.concatenate([run[1::2] for run in stable])
+    verified = _fragment_errors({k: fit[k][validation] for k in ('inside','projected_uv','observed_uv')},
+                                frames[validation], stride=2)
+    if max(f['median_error_fraction'] for f in verified) > MAX_FRAGMENT_MEDIAN_ERROR_FRACTION:
+        return None
+    before = np.linalg.norm(original['projected_uv']-target, axis=-1)
+    after = np.linalg.norm(projected-target, axis=-1)
+    mask = inside[validation]
+    prev, curr = [np.percentile(e[validation][mask], [50,95,99]) for e in (before, after)]
+    if curr[2] >= prev[2] or np.any(curr[:2] > prev[:2]*1.05 + .5):
+        return None
+    keep = np.ones(len(frames), bool)
+    for a,b in bad:
+        keep &= (frames < a) | (frames >= b)
+    errors = after[keep][inside[keep]]
+    fit['report'].update(visible_median_px=float(np.median(errors)), visible_p95_px=float(np.percentile(errors,95)),
+                         visible_max_px=float(errors.max()), visible_min_depth_m=float(depth[keep][inside[keep]].min()),
+                         minimum_visible_points=int(inside[keep].sum(1).min()),
+                         balanced_fit=dict(training_frames=len(training), validation_frames=len(validation),
+                                           previous_p99_px=float(prev[2]), validation_p99_px=float(curr[2])))
+    fit['RT'] = path[keep]
+    return fit, fragments, keep, bad
 
 
 def _continue_shot_edges(rt, K, joints, result, image_size_hw, start, end, observed, images, valid, max_gap):
@@ -235,6 +294,20 @@ back to the long-window body orientation and ground constraint.
                 report['fragments'] = fragments
                 report['maximum_fragment_median_error_fraction'] = MAX_FRAGMENT_MEDIAN_ERROR_FRACTION
                 worst = max(fragments, key=lambda fragment: fragment['median_error_fraction'])
+                if (worst['median_error_fraction'] > MAX_FRAGMENT_MEDIAN_ERROR_FRACTION and gravity_ok
+                        and not joined and shot_images is not None):
+                    balanced = _balanced_fixed_fit(fit_data, observed_frames, result, scale_prior, fit_options,
+                                                   image_continuity)
+                    if balanced is not None:
+                        result, retained, keep, bad = balanced
+                        report.update(result['report'])
+                        report['labels'].append('balanced_fixed_fit')
+                        if bad:
+                            report['unreliable_observation_ranges'] = bad
+                            report['labels'].append('isolated_observations_rejected')
+                        observed_frames = observed_frames[keep]
+                        report['retained_fragments'] = [f for f in retained if f['source_frames'] not in bad]
+                        worst = max(report['retained_fragments'], key=lambda f: f['median_error_fraction'])
                 if worst['median_error_fraction'] > MAX_FRAGMENT_MEDIAN_ERROR_FRACTION:
                     reject = (_short_unreliable_observations(fragments, observed_frames)
                               if shot_images is not None else [])
@@ -283,15 +356,23 @@ back to the long-window body orientation and ground constraint.
                             usable[a:b], image_size_hw, up, scale_prior, check=check,
                             ground_min=None if gravity_ok else 0., joined=joined)
                         rows.append(report)
-                        if recovered is not None:
-                            indices, path, verified = recovered
+                        if not recovered:
+                            torso = result['inside'][:, np.isin(SM, [1, 2, 16, 17])].sum(1) >= 3
+                            if torso.sum() < .5 * len(torso):
+                                report['error'] = (
+                                    f'原视频第 {track_start+a+1}–{track_start+b} 帧中，仅 {int(torso.sum())} 个检测帧'
+                                    '能同时看到至少三个肩、髋关节，无法可靠对齐相机。'
+                                    '请选取肩部和骨盆同时入镜的连续片段。'
+                                )
+                        for run, (indices, path, verified) in enumerate(recovered or []):
                             indices = a + indices
                             aligned[indices] = path
                             camera_valid[indices] = True
                             recovered_range = [int(indices[0]), int(indices[-1])+1]
                             verified['training_frames'] = [a+f for f in verified['training_frames']]
                             rows.append(dict(shot=sid, source_frames=recovered_range,
-                                labels=['partial_body_validated', 'temporal_gate_skipped_sparse'],
+                                labels=['partial_body_validated' if not run else 'independent_body_validated',
+                                        'temporal_gate_skipped_sparse'],
                                 gravity_source=report['gravity_source'], **verified))
                         continue
                 report['labels'].extend(['one_similarity_across_observation_gaps', 'temporal_gate_skipped_sparse'])

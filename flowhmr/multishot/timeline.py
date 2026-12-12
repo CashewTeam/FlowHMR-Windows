@@ -49,6 +49,9 @@ def source_body_visibility(camera, report):
         a,b = row['source_frames']
         start, end = max(0,a-first), min(len(visible),b-first)
         if start < end:
+            if row.get('source_body_visible') is False:
+                visible[start:end] = False
+                continue
             ids = camera.shot_ids[start:end]
             shot = camera.shot_ids == ids[0]
             if np.all(ids == ids[0]) and not observations[shot].any() and shot.sum() == end-start:

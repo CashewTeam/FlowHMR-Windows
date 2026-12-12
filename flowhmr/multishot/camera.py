@@ -65,9 +65,12 @@ class Camera:
         if (not np.isfinite(scale) or not 0.01 <= scale <= 100
                 or translation.shape not in ((3,), (len(self.RT), 3)) or not np.isfinite(translation).all()):
             raise ValueError('Invalid character camera transform')
-        rt = self.RT.copy()
-        centers = self.centers * scale + translation
-        rt[:, :3, 3] = -np.einsum('tij,tj->ti', rt[:, :3, :3], centers)
+        # For X' = s X + d, the matching extrinsic is t' = s t - R d.
+        # Going through camera centres would multiply by R R.T and change
+        # even an untransformed export with finite-precision rotations.
+        rt = self.RT.astype(np.result_type(self.RT.dtype, np.float32))
+        shift = np.broadcast_to(translation, (len(rt), 3))
+        rt[:, :3, 3] = scale * rt[:, :3, 3] - np.einsum('tij,tj->ti', rt[:, :3, :3], shift)
         return Camera(rt, self.K.copy(), self.camera_valid.copy(), self.shot_ids.copy(),
                       self.image_size_hw.copy(), self.track_start, self.fps, self.version)
 

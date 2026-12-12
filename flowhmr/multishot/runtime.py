@@ -292,7 +292,23 @@ def estimate_shot_cameras(directory, job, shots, first, count, hw, video, device
     return rt, K, 'per_shot'
 
 
-def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, check, notify):
+def _generation_observations(sidecar, boxes, K, first):
+    """Reuse only frames measured on the same track with the exact same lens."""
+    try:
+        with np.load(sidecar, allow_pickle=False) as z:
+            points, lens = z['points'], z['K']
+            if (points.shape != (len(K), 70, 3) or points.dtype.kind != 'f' or lens.shape != K.shape
+                    or not np.array_equal(z['source_frames'], np.arange(first, first+len(K)))
+                    or not np.array_equal(z['boxes'], boxes)):
+                return None
+            match = (lens == K).all((1, 2)) & np.isfinite(points).all((1, 2))
+            points[~match] = np.nan
+            return points
+    except (OSError, ValueError, KeyError, BadZipFile):
+        return None
+
+
+def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, check, notify, *, seed=None):
     import cv2
     target, proof = folder / 'observations.npz', folder / 'observations.json'
     try:
@@ -307,7 +323,11 @@ def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, 
     except (OSError, ValueError, KeyError, BadZipFile):
         pass
     points = np.full((len(valid), 70, 3), np.nan)
-    selected = np.flatnonzero(valid)
+    if seed is not None:
+        points[valid] = seed[valid]
+    selected = np.flatnonzero(valid & ~np.isfinite(points).all((1, 2)))
+    if not len(selected):
+        return points, True
     if not np.isfinite(boxes[valid]).all():
         raise ValueError('旧任务缺少有效的人物检测框，无法补算相机观测。')
     cap = cv2.VideoCapture(str(video))
@@ -317,8 +337,8 @@ def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, 
         with acquire_sam() as extractor:
             for i, frame in enumerate(selected):
                 check()
-                if frame != previous+1:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(first+frame))
+                if frame != previous+1 and not cap.set(cv2.CAP_PROP_POS_FRAMES, int(first+frame)):
+                    raise ValueError(f'无法定位原视频第 {first+frame+1} 帧。')
                 ok, image = cap.read()
                 if not ok:
                     raise ValueError(f'无法读取原视频第 {first+frame+1} 帧。')
@@ -502,22 +522,22 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
         if not np.array_equal(eligible, valid):
             identity['observation_support'] = array_digest(eligible)
         sidecar = directory / ('input/input_sam3d_feat' + ('_static' if job['params'].get('static_camera') else '') + '.pt.observations.npz')
-        points, reused = None, False
-        try:
-            with np.load(sidecar, allow_pickle=False) as z:
-                cached_points = z['points']
-                if (np.array_equal(z['K'], K) and np.array_equal(z['boxes'], boxes)
-                    and np.array_equal(z['source_frames'], np.arange(first,first+len(joints)))
-                    and cached_points.shape == (len(joints),70,3) and np.isfinite(cached_points[eligible]).all()):
-                    points, reused = cached_points, True
-        except (OSError, ValueError, KeyError, BadZipFile):
-            pass
-        if points is None:
-            points, reused = _observations(folder, video, boxes, K, eligible, first, acquire_sam, identity, check, notify)
+        points = _generation_observations(sidecar, boxes, K, first)
+        available = int(np.isfinite(points[eligible]).all((1, 2)).sum()) if points is not None else 0
+        reused = available == eligible.sum()
+        if not reused:
+            points, reused = _observations(folder, video, boxes, K, eligible, first, acquire_sam,
+                                           identity, check, notify, seed=points)
         if support is not None and not support.all() and (mode == 'per_shot' or not job.get('track_fragments')):
             continuity = _short_camera_continuity(video, first, valid, support, check)
-        source = dict(raw_camera=mode, observations_reused=reused, observations_identity=identity)
+        sampled = 0 if reused else int(eligible.sum()) - available
+        source = dict(raw_camera=mode, observations_reused=bool(reused), observations_identity=identity,
+                      sampling=dict(reused_frames=int(eligible.sum())-sampled, sampled_frames=sampled))
     eligible = valid if support is None else valid & support
+    if (support is not None and not support.all() and not job.get('track_fragments') and len(shots) == 1
+            and job['params'].get('static_camera') and np.allclose(rt, rt[0], rtol=0, atol=1e-7)):
+        from .background_camera import fixed_dropout_continuity
+        continuity = fixed_dropout_continuity(video, first, boxes, K, valid, support, check, continuity)
     if source['raw_camera'] == 'archived_inputs' and (not job.get('camera_force') or not video.is_file()):
         gravity = {int(k): v for k, v in meta['gravity'].items()}
         gravity_diagnostic = dict(status='archived')
@@ -554,6 +574,12 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
         camera, background = continue_background_run(video, camera, rt, boxes, valid, shot_images, partial_runs, check)
         if background:
             report.setdefault('background_alignment', []).extend(background)
+    elif (shot_images is not None and not job['params'].get('static_camera')
+          and not camera.camera_valid.all() and len(shots) == 1):
+        from .background_camera import recover_entry_exit
+        camera, evidence = recover_entry_exit(video, camera, rt, boxes, valid, shot_images, report, check)
+        if evidence:
+            report.setdefault('background_alignment', []).extend(evidence)
     if job['params'].get('static_camera') and video.is_file():
         camera = _refine_fixed_path(video, folder, camera, report, rt, K, joints, points,
             boxes if boxes is not None else _saved_boxes(directory, first, len(joints)),

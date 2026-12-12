@@ -10,6 +10,61 @@ from scipy.spatial.transform import Rotation
 from .timeline import intervals
 
 
+def fixed_dropout_continuity(video, first, boxes, K, valid, support, check, previous):
+    """Verify short detector dropouts against stationary scenery in every frame.
+
+    A one-to-three-frame detection inside a gap may be an unreliable
+    reacquisition. Check the whole gap, including those frames. The camera
+    fitter still decides whether to use or discard the observations.
+    """
+    if boxes is None or not np.allclose(K, K[0]):
+        return previous
+    stable = support.copy()
+    for a, b in intervals(support):
+        if b-a <= 3 and a and b < len(stable):
+            stable[a:b] = False
+    gaps = [(a,b) for a,b in intervals(~stable)
+            if 0 < a < b < len(valid) and 4 <= b-a <= 9 and valid[a-1:b+1].all()]
+    if not gaps:
+        return previous
+    continuous = np.zeros(len(valid), bool) if previous is None else previous.copy()
+    cap = cv2.VideoCapture(str(video))
+    try:
+        for a,b in gaps:
+            check()
+            if (not np.isfinite(boxes[a-1:b+1]).all()
+                    or not cap.set(cv2.CAP_PROP_POS_FRAMES, int(first+a-1))):
+                continue
+            for i in range(a-1, b+1):
+                check()
+                ok, image = cap.read()
+                if not ok:
+                    break
+                gray, mask, _, scale = _background_view(image, boxes[i], K[i])
+                h,w = gray.shape
+                if i == a-1:
+                    anchor = gray
+                    corners = cv2.goodFeaturesToTrack(gray, 160, .01, 10, mask=mask, blockSize=5)
+                    if corners is None or len(corners) < 16:
+                        break
+                    src = corners[:,0]
+                    continue
+                dst, status, cost = cv2.calcOpticalFlowPyrLK(anchor, gray, src, None)
+                ids = np.flatnonzero(status[:,0].astype(bool) & (cost[:,0] < 10)
+                                     & (np.linalg.norm(dst-src, axis=1) < 1.5*scale)
+                                     & (dst >= 0).all(1) & (dst < [w,h]).all(1))
+                ids = ids[mask[dst[ids,1].astype(int), dst[ids,0].astype(int)] > 0]
+                if len(ids) < max(16, .6*len(src)) or np.min(np.ptp(src[ids], axis=0)/[w,h]) < .35:
+                    break
+            else:
+                continuous[a:b] = True
+    except cv2.error:
+        return previous
+    finally:
+        cap.release()
+    return continuous
+
+
 def complete_cutaway_cameras(video, camera, raw, boxes, valid, textured, check, *, ungated=None):
     """Fill only short gaps supported by the same 3D background across the gap."""
     missing = valid & textured & ~camera.camera_valid
@@ -105,6 +160,30 @@ def complete_cutaway_cameras(video, camera, raw, boxes, valid, textured, check, 
 
 _BACKGROUND_BLOCK = 8
 _BACKGROUND_EDGE_LIMIT = 240
+
+
+def recover_entry_exit(video, camera, raw, boxes, valid, textured, report, check):
+    """Locate the camera before entry or after exit without inventing a body."""
+    runs = intervals(camera.camera_valid)
+    if len(runs) != 1 or not np.all(camera.shot_ids == camera.shot_ids[0]):
+        return camera, []
+    lo, hi = runs[0]
+    if hi-lo < 45 or not any('trusted' in row['labels'] for row in report['shots']):
+        return camera, []
+    # Never override a rejected body fit or use a missing range as evidence
+    # for another shot. Require the entire edge to have no visible landmarks.
+    edge = np.zeros(len(valid), bool)
+    for row in report['shots']:
+        a,b = row['source_frames']
+        if ('no_observation' in row['labels'] and (a,b) in ((0,lo), (hi,len(valid)))
+                and 0 < b-a <= 30 and valid[a:b].all() and textured[a:b].all()):
+            edge[a:b] = True
+    if not edge.any():
+        return camera, []
+    result, evidence = continue_background_run(video, camera, raw, boxes, edge, textured, runs, check)
+    for row in evidence:
+        row['source_body_visible'] = False
+    return result, evidence
 
 
 def _camera_centers(poses):

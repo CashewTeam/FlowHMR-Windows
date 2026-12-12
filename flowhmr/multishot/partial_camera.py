@@ -81,7 +81,7 @@ def recover_supported_run(rt, K, joints, points, usable, image_size_hw, up, scal
                 if best is None or score > best[0]:
                     indices = np.arange(lo, hi)
                     held_out = validation[supported[validation]]
-                    best = score, indices, path[indices], dict(
+                    best = score, indices, path, supported, errors, dict(
                         method='fixed_similarity_verified_on_held_out_body_evidence',
                         scale=result['world_scale'], training_frames=[int(start), int(start+window)],
                         validation_frames=int(len(held_out)),
@@ -91,5 +91,28 @@ def recover_supported_run(rt, K, joints, points, usable, image_size_hw, up, scal
                     )
     if best is None:
         return None
-    _, indices, path, report = best
-    return indices, path, report
+    _, indices, path, supported, errors, report = best
+    # Independently observed stretches outside the training window may
+    # agree with the very same path. Do not fit a second camera or bridge
+    # frames between them. Keep the dominant-run rule for fixed cameras.
+    runs = [(indices, path[indices], report)]
+    if not stationary:
+        from .background_camera import _same_shot_step
+        start, end = report['training_frames']
+        typical = _visible_median(errors, visible)
+        for lo, hi in intervals(supported & (typical <= .12)):
+            if (hi-lo < 15 or (lo < end and hi > start)
+                    or (lo <= indices[-1] and hi > indices[0])):
+                continue
+            check()
+            if (np.median(typical[lo:hi]) > .08 or not _same_shot_step(path[lo:hi])
+                    or np.max(abs(np.diff(np.log(K[lo:hi, 0, 0])))) > .10):
+                continue
+            held = np.arange(lo, hi)
+            px = errors[held] * size[held, None]
+            runs.append((held, path[held], dict(
+                method='same_similarity_verified_outside_training_window',
+                scale=report['scale'], training_frames=report['training_frames'],
+                validation_frames=hi-lo, validation_error_fraction=float(np.median(typical[held])),
+                visible_median_px=float(np.median(px[visible[held]])), raw_trajectory_preserved=True)))
+    return runs
