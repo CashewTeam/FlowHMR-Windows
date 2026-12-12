@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -116,6 +117,15 @@ def merge_fingers(output, rotations, valid):
     return result
 
 
+def _worker_failure(returncode, tail):
+    # A native crash can leave an unrelated library warning as the last line.
+    code = f"0x{returncode:08X}" if returncode >= 0x80000000 else str(returncode)
+    cause = next((line for line in reversed(tail)
+                  if re.match(r"^(?:[\w.]*(?:Error|Exception)|Fatal Python error|Windows fatal exception)(?::|$)", line)), None)
+    detail = cause[:800] if cause else "请查看 logs/web.stdout.log 中的 [hamer] worker error 记录。"
+    return f"HaMeR 手指精修失败（子进程退出码 {code}）：{detail}"
+
+
 def refine_fingers(video_path, hand_boxes_path, start_frame, output, *, device,
                    stride=1, cancel_check=None, on_progress=None):
     import numpy as np
@@ -181,10 +191,11 @@ def refine_fingers(video_path, hand_boxes_path, start_frame, output, *, device,
                         break
                     if on_progress is not None:
                         on_progress(event["frame"], frames, event["message"])
-                if child.wait() != 0:
+                returncode = child.wait()
+                if returncode != 0:
                     detail = "\n".join(tail)[-4000:]
-                    print(f"  [hamer] worker error:\n{detail}", flush=True)
-                    raise RuntimeError(f"HaMeR 手指精修失败：{next((line for line in reversed(tail) if line), '请查看后台日志。')}")
+                    print(f"  [hamer] worker error: exit={returncode}\n{detail}", flush=True)
+                    raise RuntimeError(_worker_failure(returncode, tail))
             finally:
                 if child.poll() is None:
                     child.kill()

@@ -804,6 +804,7 @@ body { height: 100dvh; }
 .camera-export-formats { display: flex; margin: 3px 0; }
 .camera-export-formats button { justify-content: center; }
 .source-camera-operation { flex: 1 1 95px; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.source-camera-operation, #jobError { max-height: 8em; overflow: auto; user-select: text; }
 .source-camera-warning {
   flex: 0 0 auto; min-width: 0;
   padding: 8px 12px; border-bottom: 1px solid #b98a3c;

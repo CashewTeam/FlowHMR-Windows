@@ -1,6 +1,6 @@
 import * as api from './api.js';
 import { cameraActive, cameraAvailable, cameraOperationMessage, cameraStatusForJob, cameraStatusMessage } from './camera-messages.js';
-import { message as m, setAttr, setText } from './i18n.js';
+import { localize, message as m, setAttr, setText } from './i18n.js';
 import { $, downloadBlob, safeStem, show } from './utils.js';
 
 export function bindSourceCamera({ showing, enter, exit, replaceCamera, exportTransform }) {
@@ -38,8 +38,9 @@ export function bindSourceCamera({ showing, enter, exit, replaceCamera, exportTr
     const operation = cameraOperationMessage(status) || (preparing && cached ? m('camera.recomputing_old') : '');
     const content = error || (exporting ? m('export.preparing') : operation || (opening ? m('camera.reading') :
       status ? cameraStatusMessage(status) : ''));
-    setText(notice, content);
-    setAttr(notice, 'title', status?.error ?? '');
+    const reason = status?.camera_state === 'failed' && !error && !preparing && !opening && !exporting
+      ? status.error : '';
+    setText(notice, reason ? () => `${localize(content)} ${reason}` : content);
     show(notice, !!content);
   }
 

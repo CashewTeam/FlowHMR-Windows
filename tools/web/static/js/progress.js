@@ -269,10 +269,11 @@ export function initProgress() {
       renderCorrection(job.correction, job.params);
       setText($("workspaceState"), () => job.status === "running" ? `${job.progress}% · ${jobMessage(job)}`
         : job.status === "done" ? `${jobMessage(job)} · FlowHMR` : statusLabel(job.status));
-      const error = job.camera_error ? cameraStatusMessage(status) : serverMessage(job.error_code, job.error_params, job.error);
+      const cameraFailure = job.status === "done" && job.camera_state === "failed";
+      const error = cameraFailure ? job.camera_error : serverMessage(job.error_code, job.error_params, job.error);
       setText($("jobError"), error);
-      setAttr($("jobError"), "title", job.camera_error || job.error || "");
-      show("jobError", (job.status === "failed" || job.camera_state === 'failed') && !!localize(error));
+      setAttr($("jobError"), "title", cameraFailure ? "" : job.error || "");
+      show("jobError", (job.status === "failed" || cameraFailure) && !!localize(error));
     },
     showError(msg) {
       show("jobCard");
