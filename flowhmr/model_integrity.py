@@ -88,7 +88,7 @@ def pinned_asset(relative: str | None) -> sources.Asset | None:
                                          if name.casefold() == relative), None) if os.name == "nt" else None)
 
 
-def check(path) -> Verdict:
+def check(path, *, use_cache=True) -> Verdict:
     """Stat-level check: existence plus the size the source declares."""
     path = Path(path)
     relative = relative_name(path)
@@ -109,19 +109,19 @@ def check(path) -> Verdict:
             return Verdict("incomplete", label, info.st_size, expected, detail, "file_incomplete")
         return Verdict("corrupt", label, info.st_size, expected,
                        f"文件为 {info.st_size} 字节，应为 {expected} 字节", "file_wrong_size")
-    entry = _cached_entry(relative) if asset and asset.sha256 else None
+    entry = _cached_entry(relative) if use_cache and asset and asset.sha256 else None
     if entry and asset and asset.sha256 and _entry_matches(entry, info) and entry.get("sha256") != asset.sha256:
         return Verdict("corrupt", label, info.st_size, expected, "SHA-256 与发布值不一致", "file_digest_mismatch")
     return Verdict("ok", label, info.st_size, expected)
 
 
-def digest(path) -> str:
-    """SHA-256 of the file, reusing the cached value while size and mtime match."""
+def digest(path, *, refresh=False) -> str:
+    """Return the SHA-256, optionally re-reading and updating the cached digest."""
     path = Path(path)
     info = path.stat()
     relative = relative_name(path)
     entry = _cached_entry(relative) if pinned_asset(relative) else None
-    if entry and _entry_matches(entry, info) and entry.get("sha256"):
+    if not refresh and entry and _entry_matches(entry, info) and entry.get("sha256"):
         return entry["sha256"]
     hasher = hashlib.sha256()
     with path.open("rb") as stream:
@@ -168,11 +168,13 @@ def verify(deep: bool = False, *, required_paths=None) -> list[Verdict]:
     with _verify_lock:
         verdicts = []
         for path in paths:
-            verdict = check(path)
+            # A same-size in-place replacement can keep the old timestamps.
+            # An explicit deep check must retry both cached hits and failures.
+            verdict = check(path, use_cache=not deep)
             asset = pinned_asset(relative_name(path))
             if verdict.ok and deep and asset and asset.sha256:
                 try:
-                    if digest(path) != asset.sha256:
+                    if digest(path, refresh=True) != asset.sha256:
                         verdict = Verdict("corrupt", verdict.relative, verdict.size, asset.size,
                                           "SHA-256 与发布值不一致", "file_digest_mismatch")
                 except OSError:
