@@ -39,6 +39,23 @@ _REQUIRED = {VERSION_FILE, "FlowHMR.exe", "app.py", "runtime/python.exe", "runti
              "tools/web/index.html", "tools/windows/desktop_launcher.pyw", "tools/windows/desktop_update.py",
              "tools/web/static/js/update.js"}
 _TRANSFER = {"download", "verify", "stage", "stopping"}
+_DEFAULT_PREFERENCES = {"auto_check": True, "show_popup": True, "ignored_version": None}
+
+
+def _read_preferences(path):
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    preferences = _DEFAULT_PREFERENCES.copy()
+    if isinstance(saved, dict):
+        for key in ("auto_check", "show_popup"):
+            if isinstance(saved.get(key), bool):
+                preferences[key] = saved[key]
+        ignored = saved.get("ignored_version")
+        if isinstance(ignored, str) and _VERSION.fullmatch(ignored):
+            preferences["ignored_version"] = ignored
+    return preferences
 
 
 @dataclass(frozen=True)
@@ -196,6 +213,8 @@ class DesktopUpdate:
     def __init__(self, root):
         self.root = root
         self.work = root / ".cache/program-update"
+        self.preference_path = root / ".cache/desktop-update.json"
+        self.preferences = _read_preferences(self.preference_path)
         self.current = read_version(root) if (root / "runtime/python.exe").is_file() else None
         self.lock = Lock()
         self.stop = Event()
@@ -206,6 +225,8 @@ class DesktopUpdate:
         queued = (read_version(self.work / "ready/files") or read_version(self.work, "rollback-request.txt")) if self.current else None
         self.state = {"version": self.current, "status": "ready" if queued else "idle", "target": queued,
                       "received": 0, "total": 0, "message": None}
+        if self.current and self.work.is_dir():
+            Thread(target=self._clean_retired, name="flowhmr-update-cleanup", daemon=True).start()
 
     def _saved_version(self):
         applying = self.work / "applying"
@@ -218,6 +239,7 @@ class DesktopUpdate:
         saved = self._saved_version() if self.current else None
         target = self.releases.get(self.state["target"])
         return {**self.state, "downloadable": self.release is not None, "saved": saved,
+                "preferences": self.preferences.copy(),
                 "notes": target.notes if target else None,
                 "releases": [{"version": release.version, "url": release.url, "installable": release.installable}
                              for release in self.releases.values() if release.version != self.current and release.version != saved]}
@@ -226,10 +248,32 @@ class DesktopUpdate:
         with self.lock:
             return self._snapshot()
 
+    def set_preference(self, key, value):
+        with self.lock:
+            if key == "ignored_version":
+                if value is not None and (not isinstance(value, str) or not _VERSION.fullmatch(value)
+                                          or value != self.state["target"]):
+                    raise ValueError("Invalid update version")
+            elif key not in ("auto_check", "show_popup") or not isinstance(value, bool):
+                raise ValueError("Invalid update preference")
+            preferences = {**self.preferences, key: value}
+            path = self.preference_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stream = NamedTemporaryFile(dir=path.parent, delete=False)
+            temporary = Path(stream.name)
+            try:
+                with stream:
+                    stream.write(json.dumps(preferences).encode("utf-8"))
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.preferences = preferences
+            return preferences.copy()
+
     def check(self, manual=False):
         with self.lock:
             if (self.current and not self.checking and self.state["status"] not in _TRANSFER | {"ready"}
-                    and (manual or monotonic() >= self.next_check)):
+                    and (manual or (self.preferences["auto_check"] and monotonic() >= self.next_check))):
                 self.checking = True
                 self.next_check = monotonic() + CHECK_INTERVAL
                 self.state.update(status="checking", message=None)
@@ -264,7 +308,6 @@ class DesktopUpdate:
             timeout.cancel()
             with self.lock:
                 self.checking = False
-            self._clean_retired()
 
     def _clean_retired(self):
         if not self.work.is_dir() or self.work.resolve() != self.work:

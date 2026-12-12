@@ -1,4 +1,8 @@
 export default Object.freeze({
+  "update.auto_check": "Automatically check for updates",
+  "update.show_popup": "Show a pop-up when an update is available",
+  "update.ignore_version": "Ignore reminders for v{version}",
+  "update.save_failed": "Could not save update preferences. Please try again.",
   "person.join_label": "Join fragments by person (experimental)",
   "person.join_help": "Select one person’s fragments, then confirm and select the next person. Click a confirmed person to undo.",
   "person.group_chip": "Person {number} · {count} clips ×",
@@ -1099,5 +1103,5 @@ export default Object.freeze({
   "keyframes.target_failed": "Retarget reduction failed",
   "keyframes.target_rotation": "Rotation tolerance (°)",
   "keyframes.target_position": "Position tolerance (m)",
-  "keyframes.target_hint": "Target tolerances: rotation in degrees, position in metres; smaller values keep more keys.",
+  "keyframes.target_hint": "Target tolerances: rotation in degrees, position in metres; smaller values keep more keys."
 });

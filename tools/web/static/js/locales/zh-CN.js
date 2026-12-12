@@ -1,4 +1,8 @@
 export default Object.freeze({
+  "update.auto_check": "自动检查更新",
+  "update.show_popup": "发现新版本时弹窗提醒",
+  "update.ignore_version": "忽略 v{version} 的提醒",
+  "update.save_failed": "更新偏好保存失败，请重试。",
   "person.join_label": "按人物接续片段（实验性）",
   "person.join_help": "一次勾选同一人的片段，确认后再选下一人。点击已确认的人物可撤回。",
   "person.group_chip": "第 {number} 人 · {count} 段 ×",
@@ -1099,5 +1103,5 @@ export default Object.freeze({
   "keyframes.target_failed": "重定向精简失败",
   "keyframes.target_rotation": "旋转容差 (°)",
   "keyframes.target_position": "位移容差 (m)",
-  "keyframes.target_hint": "目标角色容差：旋转按角度、位移按米计算；容差越小，关键帧越多。",
+  "keyframes.target_hint": "目标角色容差：旋转按角度、位移按米计算；容差越小，关键帧越多。"
 });

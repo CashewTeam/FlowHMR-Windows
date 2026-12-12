@@ -1,4 +1,10 @@
 export default Object.freeze({
+  "server.param_hand_smooth": "손 스무딩 강도는 0~50 사이의 숫자여야 합니다.",
+  "server.param_hand_smooth_preset": "가림 및 흔들림 억제는 끔, 표준, 강력 중에서 선택하세요.",
+  "update.auto_check": "자동으로 업데이트 확인",
+  "update.show_popup": "새 버전이 있으면 팝업 표시",
+  "update.ignore_version": "v{version} 알림 무시",
+  "update.save_failed": "업데이트 설정을 저장할 수 없습니다. 다시 시도하세요.",
   "person.join_label": "인물별로 구간 연결 (실험적)",
   "person.join_help": "한 사람의 구간을 선택하고 확정한 뒤 다음 인물을 선택하세요. 확정된 인물을 클릭하면 취소할 수 있습니다.",
   "person.group_chip": "인물 {number} · {count}개 구간 ×",
@@ -1097,5 +1103,5 @@ export default Object.freeze({
   "keyframes.target_failed": "리타기팅 감소 실패",
   "keyframes.target_rotation": "회전 허용 오차 (°)",
   "keyframes.target_position": "위치 허용 오차 (m)",
-  "keyframes.target_hint": "대상 허용 오차: 회전은 도, 위치는 미터입니다. 작을수록 키가 많아집니다.",
+  "keyframes.target_hint": "대상 허용 오차: 회전은 도, 위치는 미터입니다. 작을수록 키가 많아집니다."
 });

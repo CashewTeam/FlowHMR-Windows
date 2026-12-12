@@ -1,4 +1,10 @@
 export default Object.freeze({
+  "server.param_hand_smooth": "L’intensité du lissage des mains doit être comprise entre 0 et 50.",
+  "server.param_hand_smooth_preset": "Pour la suppression des occlusions et tremblements, choisissez Désactivé, Standard ou Fort.",
+  "update.auto_check": "Rechercher automatiquement les mises à jour",
+  "update.show_popup": "Afficher une fenêtre dès qu’une mise à jour est disponible",
+  "update.ignore_version": "Ignorer les rappels pour la v{version}",
+  "update.save_failed": "Impossible d’enregistrer les préférences de mise à jour. Réessayez.",
   "person.join_label": "Joindre les fragments par personne (expérimental)",
   "person.join_help": "Sélectionnez les fragments d’une personne, confirmez, puis passez à la suivante. Cliquez sur une personne confirmée pour annuler.",
   "person.group_chip": "Personne {number} · {count} fragments ×",
@@ -1097,5 +1103,5 @@ export default Object.freeze({
   "keyframes.target_failed": "Échec de la réduction du retarget",
   "keyframes.target_rotation": "Tolérance de rotation (°)",
   "keyframes.target_position": "Tolérance de position (m)",
-  "keyframes.target_hint": "Tolérances de la cible : rotation en degrés, position en mètres ; plus petit = plus de clés.",
+  "keyframes.target_hint": "Tolérances de la cible : rotation en degrés, position en mètres ; plus petit = plus de clés."
 });

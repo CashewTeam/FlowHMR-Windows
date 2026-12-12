@@ -227,6 +227,9 @@ body { height: 100dvh; }
 .update-dialog { position: fixed; inset: 38px 12px auto auto; z-index: 35; width: min(370px, calc(100vw - 24px)); margin: 0; }
 .update-details { display: grid; gap: 6px; padding: 12px; font-size: 12px; min-height: 0; overflow: auto; }
 .update-details p { margin: 0; }
+.update-preferences { display: grid; gap: 4px; margin: 4px 0 0; padding: 7px 0 0; border: 0; border-top: 1px solid var(--line); min-width: 0; }
+.update-preferences label { display: flex; align-items: center; gap: 7px; min-height: 22px; cursor: pointer; }
+.update-preferences input { margin: 0; accent-color: var(--active); }
 .update-notes { margin-top: 4px; padding-top: 7px; border-top: 1px solid var(--line); }
 .update-notes h3 { margin: 0 0 4px; font-size: inherit; }
 #updateNotesText { max-height: min(30dvh, 216px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }

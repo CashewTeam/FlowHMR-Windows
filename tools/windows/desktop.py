@@ -288,6 +288,14 @@ def expose_updates(window, port, backend, trial_ready, choose):
     def check_updates(manual=False):
         return updater.check(manual is True) if local_page() else None
 
+    def set_update_preference(key, value):
+        if local_page() and updater.current:
+            try:
+                return updater.set_preference(key, value)
+            except (OSError, ValueError):
+                logging.exception("Could not save update preferences")
+        return None
+
     def download_update():
         return updater.download() if local_page() else None
 
@@ -310,7 +318,7 @@ def expose_updates(window, port, backend, trial_ready, choose):
         trial_ready.set()
 
     window.expose(get_update_state, check_updates, download_update, stop_update, manual_update,
-                  select_update_version, confirm_update_boot)
+                  select_update_version, set_update_preference, confirm_update_boot)
 
 
 def connect(window, port, backend, *, trial=False):

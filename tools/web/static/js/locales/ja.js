@@ -1,4 +1,10 @@
 export default Object.freeze({
+  "server.param_hand_smooth": "手の平滑化の強度は 0～50 の数値で指定してください。",
+  "server.param_hand_smooth_preset": "遮蔽・揺れの抑制はオフ、標準、強力のいずれかを選択してください。",
+  "update.auto_check": "更新を自動的に確認",
+  "update.show_popup": "新しいバージョンをポップアップで通知",
+  "update.ignore_version": "v{version} の通知をスキップ",
+  "update.save_failed": "更新設定を保存できませんでした。もう一度お試しください。",
   "person.join_label": "人物ごとに区間を接続（実験的）",
   "person.join_help": "同じ人物の区間を選び、確定してから次の人物を選びます。確定済みの人物をクリックすると取り消せます。",
   "person.group_chip": "{number} 人目 · {count} 区間 ×",
@@ -1097,5 +1103,5 @@ export default Object.freeze({
   "keyframes.target_failed": "リターゲット削減に失敗しました",
   "keyframes.target_rotation": "回転許容差 (°)",
   "keyframes.target_position": "位置許容差 (m)",
-  "keyframes.target_hint": "ターゲットの許容差：回転は度、位置はメートル。小さいほどキーが増えます。",
+  "keyframes.target_hint": "ターゲットの許容差：回転は度、位置はメートル。小さいほどキーが増えます。"
 });

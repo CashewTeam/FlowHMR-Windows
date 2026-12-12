@@ -9,18 +9,40 @@ const STATUS = {
   download: "download.fetching", verify: "download.verify", stopping: "job.stopping", cancelled: "download.cancelled",
 };
 
+// Only add formatting used by our releases. Never interpret remote text as HTML.
+function renderNotes(notes) {
+  const node = $("updateNotesText");
+  if (!notes) return setText(node, m("update.notes_empty"));
+  const text = notes.replace(/^[-*] /gm, "• ");
+  const tokens = /\*\*([^*\r\n]+)\*\*|\[([^\]\r\n]+)\]\((https:\/\/github\.com\/xiaoerofficial021-collab\/FlowHMR-Windows\/[^\s)]+)\)/g;
+  setText(node, "");
+  let offset = 0;
+  for (const match of text.matchAll(tokens)) {
+    const [, bold, label, url] = match;
+    const part = el(url ? "a" : "strong", "", bold || label);
+    if (url) Object.assign(part, { href: url, target: "_blank", rel: "noopener noreferrer" });
+    node.append(text.slice(offset, match.index), part);
+    offset = match.index + match[0].length;
+  }
+  node.append(text.slice(offset));
+}
+
 export function initUpdates() {
   const menu = $("menuUpdates"), updateButton = $("btnUpdate"), dialog = $("updateDialog");
   const check = $("updateCheck"), download = $("updateDownload"), stop = $("updateStop"), progress = $("updateProgress");
   const manual = $("updateManual"), versions = $("updateVersionSelect"), applyVersion = $("updateApplyVersion");
   const olderZip = $("updateOlderZip");
+  const preferences = $("updatePreferences"), autoCheck = $("updateAutoCheck");
+  const showPopup = $("updateShowPopup"), ignore = $("updateIgnore");
   const announced = new Set();
   let bridge, state, timer, revision = 0, workspaceReady = false;
-  let releases = [], historyStamp = "";
+  let settings, interval, automatic = false;
+  let releases = [], historyStamp = "", lastNotes;
 
   function announceUpdate() {
     const target = state?.target;
-    if (!workspaceReady || !target || !AVAILABLE.has(state.status) || announced.has(target)) return;
+    if (!workspaceReady || !automatic || !target || !AVAILABLE.has(state.status) || announced.has(target)
+        || !settings.auto_check || !settings.show_popup || settings.ignored_version === target) return;
     if (!dialog.open) {
       if (document.querySelector("dialog[open]")) return;
       const focused = document.activeElement;
@@ -28,6 +50,45 @@ export function initUpdates() {
       if (focused instanceof HTMLElement && focused !== document.body) focused.focus({ preventScroll: true });
     }
     announced.add(target);
+  }
+
+  function checkAutomatically() {
+    if (!settings.auto_check || TRANSFER.has(state.status) || state.status === "ready" || preferences.disabled) return;
+    automatic = !dialog.open;
+    void request("check_updates", false);
+  }
+
+  function renderPreferences() {
+    show(preferences, !!settings);
+    if (!settings) return;
+    autoCheck.checked = settings.auto_check;
+    showPopup.checked = settings.show_popup;
+    const version = AVAILABLE.has(state.status) ? state.target
+      : state.status === "offline" ? settings.ignored_version : null;
+    ignore.checked = !!version && settings.ignored_version === version;
+    show("updateIgnoreRow", !!version);
+    setText($("updateIgnoreLabel"), m("update.ignore_version", { version }));
+    if (settings.auto_check && !interval) interval = setInterval(checkAutomatically, CHECK_INTERVAL);
+    if (!settings.auto_check && interval) {
+      clearInterval(interval);
+      interval = null;
+    }
+  }
+
+  async function savePreference(key, value) {
+    preferences.disabled = true;
+    automatic = false;
+    show("updateSaveError", false);
+    try {
+      const saved = await bridge.set_update_preference(key, value);
+      if (!saved) throw new Error("Update preference not saved");
+      settings = saved;
+    } catch {
+      show("updateSaveError", true);
+    } finally {
+      preferences.disabled = false;
+      render(state);
+    }
   }
 
   function syncVersion() {
@@ -60,6 +121,7 @@ export function initUpdates() {
   function render(next) {
     clearTimeout(timer);
     state = next;
+    settings ??= state?.preferences;
     const supported = !!state?.version;
     show(menu, supported);
     show(updateButton, supported);
@@ -76,16 +138,21 @@ export function initUpdates() {
     const key = state.message ? `update.${state.message}` : STATUS[status] ?? `update.${status}`;
     setText($("updateStatus"), m(key, { version: target, size: Math.round(total / 1e6) }));
     show("updateNotes", !!target && (state.notes != null || AVAILABLE.has(status)));
-    setText($("updateNotesText"), state.notes || m("update.notes_empty"));
-    const buttonLabel = status === "ready" ? "update.staged" : target ? "update.badge" : "update.check";
+    if (state.notes !== lastNotes) {
+      renderNotes(state.notes);
+      lastNotes = state.notes;
+    }
+    const badge = !!target && (status === "ready" || target !== settings?.ignored_version);
+    const buttonLabel = status === "ready" ? "update.staged" : badge ? "update.badge" : "update.check";
     setText(updateButton, m(buttonLabel));
-    updateButton.classList.toggle("has-update", !!target);
+    updateButton.classList.toggle("has-update", badge);
     show(progress, active);
     if (total > 0 && (status === "download" || status === "verify")) {
       progress.max = total;
       progress.value = received;
     } else progress.removeAttribute("value");
     renderHistory(active);
+    renderPreferences();
     announceUpdate();
     if (active || status === "checking") timer = setTimeout(() => request("get_update_state"), 550);
   }
@@ -109,15 +176,20 @@ export function initUpdates() {
     if (bridge || !window.pywebview?.api?.check_updates) return;
     bridge = window.pywebview.api;
     confirmBoot();
-    await request("check_updates", false);
-    if (state?.version) setInterval(() => request("check_updates", false), CHECK_INTERVAL);
+    await request("get_update_state");
+    if (state?.version && settings) checkAutomatically();
   }
 
   function openUpdates() {
+    automatic = false;
     if (!dialog.open) dialog.show();
-    if (!state?.target) void request("check_updates", true);
+    if (!state?.target || state.target === settings?.ignored_version) void request("check_updates", true);
   }
 
+  autoCheck.addEventListener("change", () => savePreference("auto_check", autoCheck.checked));
+  showPopup.addEventListener("change", () => savePreference("show_popup", showPopup.checked));
+  ignore.addEventListener("change", () => savePreference("ignored_version", ignore.checked ? state.target : null));
+  dialog.addEventListener("close", () => { automatic = false; });
   menu.addEventListener("click", openUpdates);
   updateButton.addEventListener("click", openUpdates);
   check.addEventListener("click", () => request("check_updates", true));

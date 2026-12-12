@@ -1,4 +1,10 @@
 export default Object.freeze({
+  "server.param_hand_smooth": "手部平滑強度須為 0 到 50 的數字。",
+  "server.param_hand_smooth_preset": "遮擋與顫動抑制須選擇關閉、標準或強力。",
+  "update.auto_check": "自動檢查更新",
+  "update.show_popup": "有新版本時顯示彈出通知",
+  "update.ignore_version": "忽略 v{version} 的提醒",
+  "update.save_failed": "無法儲存更新偏好設定，請重試。",
   "person.join_label": "按人物接續片段（實驗性）",
   "person.join_help": "一次勾選同一人的片段，確認後再選下一人。點選已確認的人物可撤回。",
   "person.group_chip": "第 {number} 人 · {count} 段 ×",
@@ -1097,5 +1103,5 @@ export default Object.freeze({
   "keyframes.target_failed": "重定向精簡失敗",
   "keyframes.target_rotation": "旋轉容差 (°)",
   "keyframes.target_position": "位移容差 (m)",
-  "keyframes.target_hint": "目標角色容差：旋轉按角度、位移按公尺計算；容差越小，關鍵幀越多。",
+  "keyframes.target_hint": "目標角色容差：旋轉按角度、位移按公尺計算；容差越小，關鍵幀越多。"
 });

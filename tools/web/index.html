@@ -599,6 +599,12 @@
   <div class="update-details">
     <p id="updateVersion"></p>
     <p id="updateStatus" role="status"></p>
+    <fieldset class="update-preferences hidden" id="updatePreferences">
+      <label><input type="checkbox" id="updateAutoCheck"><span data-i18n="update.auto_check">自动检查更新</span></label>
+      <label><input type="checkbox" id="updateShowPopup"><span data-i18n="update.show_popup">发现新版本时弹窗提醒</span></label>
+      <label class="hidden" id="updateIgnoreRow"><input type="checkbox" id="updateIgnore"><span id="updateIgnoreLabel"></span></label>
+      <p class="job-warning hidden" id="updateSaveError" role="alert" data-i18n="update.save_failed">更新偏好保存失败，请重试。</p>
+    </fieldset>
     <section class="update-notes hidden" id="updateNotes" aria-labelledby="updateNotesTitle">
       <h3 id="updateNotesTitle" data-i18n="update.notes">更新内容</h3>
       <p id="updateNotesText" tabindex="0"></p>
