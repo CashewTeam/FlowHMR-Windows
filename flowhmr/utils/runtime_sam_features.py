@@ -350,6 +350,7 @@ class Sam3DTokenExtractor:
         use_gpu_preprocess: Optional[bool] = None,
         sam_hand_stride: Optional[int] = None,
         adaptive_batch: bool = False,
+        placement=None,
         batch_cb: Optional[Callable[[dict], None]] = None,
         hand_boxes_out: Optional[list] = None,
         observations_out: Optional[list] = None,
@@ -411,6 +412,8 @@ class Sam3DTokenExtractor:
                     planner = SAMBatchPlanner(self.xpu_backbone_device, width * height * 3, host_processing=True)
                 else:
                     planner = SAMBatchPlanner(device, width * height * 3)
+                if placement is not None:
+                    planner.info["streaming"] = placement.streaming
 
             def hand_samples(first, count):
                 if sampled_frames is None:
@@ -447,10 +450,12 @@ class Sam3DTokenExtractor:
                         count = planner.choose(before, remaining, pending_output, hand_crops)
                     except SAMMemoryError as error:
                         can_save_memory = error.resource == "vram" or planner.shared_gpu
-                        if not can_save_memory or planner.low_memory or not can_split_hands:
-                            raise
-                        planner.split_hands()
-                        count = planner.choose(before, remaining, pending_output, hand_crops)
+                        if can_save_memory and not planner.low_memory and can_split_hands:
+                            planner.split_hands()
+                            continue
+                        if error.resource == "vram" and planner.stream_weights(placement):
+                            continue
+                        raise
                     planner.begin()
                     if batch_cb is not None and planner.info["actual"] is None:
                         planner.record(count, before, succeeded=False)
@@ -516,13 +521,18 @@ class Sam3DTokenExtractor:
                     failure = memory_error_resource(error) if planner is not None else None
                     if failure is None:
                         raise
-                    if count == 1 and (failure == "ram" or low_memory or not can_split_hands):
+                    if count == 1 and failure == "ram":
                         raise SAMMemoryError(failure) from error
                 if failure:
                     # Retry the same decoded frames after the failed tensors have unwound.
                     self._body_tokens.clear()
                     self._hand_tokens.clear()
-                    planner.retry(count, failure)
+                    if count == 1 and (low_memory or not can_split_hands):
+                        if not planner.stream_weights(placement):
+                            raise SAMMemoryError(failure)
+                        planner.info["retries"] += 1
+                    else:
+                        planner.retry(count, failure)
                     continue
                 if planner is not None:
                     planner.observe(before, planner.snapshot(), count, hand_crops(count))

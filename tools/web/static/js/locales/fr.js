@@ -407,6 +407,8 @@ export default Object.freeze({
   "sam.auto": "Taille de lot SAM automatique",
   "sam.memory_hint": "S’adapte à la mémoire vidéo et à la RAM disponibles pendant le traitement",
   "progress.sam_range": "Lots de {min} à {max} images",
+  "progress.sam_streaming": "Mémoire vidéo réduite (chargement par couche)",
+  "progress.sam_split": "Mains traitées séparément",
   "progress.ram_free": "{free} Gio de RAM disponibles",
   "server.sam_low_ram": "SAM manque de mémoire vive. Libérez de la RAM et relancez la tâche.",
   "server.sam_low_vram": "SAM manque de mémoire vidéo. Libérez de la mémoire vidéo et relancez la tâche.",

@@ -84,6 +84,12 @@ class _Memory:
     driver_budget: int = 0
     driver_usage: int = 0
     vram_unreported: bool = False
+    allocator_limit: int = 0
+    fragmented: int = 0
+
+    @property
+    def reusable(self):
+        return max(0, self.reserved - self.allocated - self.fragmented)
 
 
 class SAMBatchPlanner:
@@ -128,7 +134,7 @@ class SAMBatchPlanner:
 
     def before_batch(self):
         memory = self.snapshot()
-        cached = memory.reserved - memory.allocated
+        cached = memory.reusable
         if cached >= 256 * MIB and (memory.vram_room < cached or self.shared_gpu and memory.ram_room < cached):
             # The OS has already squeezed the budget. Return spare cache
             # before assuming its blocks are still resident and reusable.
@@ -163,6 +169,20 @@ class SAMBatchPlanner:
                     memory.vram_room = max(0, memory.ram_room) + max(0, memory.reserved - memory.allocated)
                 return memory
             memory.vram_free, memory.vram_total = free, total
+            if self.device.type == "cuda" and not self.shared_gpu and acc.is_initialized():
+                # Split blocks pinned by live weights cannot be returned to the
+                # driver and may be too small for the next contiguous request.
+                with suppress(AttributeError, RuntimeError):
+                    stats = acc.memory_stats(self.device)
+                    memory.fragmented = stats.get("inactive_split_bytes.all.current", 0)
+                # mem_get_info reports the adapter, even with a smaller
+                # per-process allocator cap. The cap includes reserved blocks.
+                with suppress(AttributeError, RuntimeError):
+                    fraction = acc.get_per_process_memory_fraction(self.device)
+                    if 0 <= fraction < 1:
+                        memory.allocator_limit = round(fraction * acc.get_device_properties(self.device).total_memory)
+                        free = min(free, memory.allocator_limit - memory.reserved)
+                        total = min(total, memory.allocator_limit)
             budget = self.driver.local() if self.driver is not None else None
             if budget is not None:
                 memory.driver_budget, memory.driver_usage = budget
@@ -170,7 +190,7 @@ class SAMBatchPlanner:
             reserve = max(768 * MIB, min(2 * 1024 * MIB, total // 12))
             if self.hip_on_windows and budget is None:
                 reserve *= 2  # Keep more headroom without the Windows driver budget.
-            memory.vram_room = free + max(0, memory.reserved - memory.allocated) - reserve
+            memory.vram_room = free + memory.reusable - reserve
         return memory
 
     def choose(self, memory, remaining, pending_output, hand_crops):
@@ -201,7 +221,7 @@ class SAMBatchPlanner:
         # for the actual samples in this upcoming span, including short tails.
         vram_per_crop = max(256 * MIB, self.vram_per_crop * 5 // 4)
         vram_per_frame = max(256 * MIB, self.vram_per_frame * 5 // 4)
-        cached = max(0, memory.reserved - memory.allocated)
+        cached = memory.reusable
         fits_gpu = False
         for count in range(maximum, 0, -1):
             source_images = 0 if self.low_memory else count * self.frame_bytes
@@ -225,8 +245,17 @@ class SAMBatchPlanner:
         if self.gpu:
             peak_allocated = self.accelerator.max_memory_allocated(self.device)
             peak_reserved = self.accelerator.max_memory_reserved(self.device)
-            extra = max(peak_allocated - before.allocated, peak_reserved - before.reserved,
-                        after.driver_usage - before.driver_usage, before.vram_free - after.vram_free)
+            self.info["peak_reserved_mib"] = max(self.info.get("peak_reserved_mib", 0), peak_reserved // MIB)
+            # A different app taking VRAM shrinks the next snapshot's budget.
+            # Do not also charge its allocations to every future SAM crop.
+            # First-use driver workspaces are already reflected in free
+            # memory. On the cold batch use the allocator's actual peaks.
+            driver_growth = (after.driver_usage - before.driver_usage
+                             if self.last_good and before.driver_budget and after.driver_budget else 0)
+            # A lazily loaded encoder (XPU) and other persistent allocations
+            # remain in the next snapshot. Only scale the transient cost.
+            retained = max(0, after.allocated - before.allocated)
+            extra = max(peak_allocated - before.allocated, peak_reserved - before.reserved, driver_growth) - retained
             if hand_crops:
                 self.vram_per_crop = max(self.vram_per_crop, (extra + hand_crops - 1) // hand_crops)
             if hand_crops <= count:
@@ -245,14 +274,23 @@ class SAMBatchPlanner:
         self.low_memory = True
         print("  [sam] using CPU crops and separate hand passes to save VRAM", flush=True)
 
+    def stream_weights(self, placement):
+        if placement is None or placement.streaming or not placement.stream(self):
+            return False
+        self.info["streaming"] = True
+        # Measure a single frame again after changing resident weights.
+        self.last_good = self.vram_per_crop = self.vram_per_frame = 0
+        return True
+
     def release_cache(self):
         with self.accelerator.device(self.device):
             self.accelerator.empty_cache()
 
     def retry(self, count, resource):
         if count > 1:
-            self.retry_limit = count - 1
-            self.retry_size = count // 2
+            # Stay at the reduced size for this job. Growing right back toward
+            # a failed size causes repeated OOMs on fragmented small cards.
+            self.retry_limit = self.retry_size = count // 2
         else:
             self.split_hands()
             self.retry_limit = self.retry_size = 1
@@ -271,5 +309,9 @@ class SAMBatchPlanner:
         info["ram_free_mib"] = memory.ram_free // MIB
         if self.gpu and not memory.vram_unreported:
             info.update(free_mib=memory.vram_free // MIB, total_mib=memory.vram_total // MIB)
+            info.update(room_mib=memory.vram_room // MIB, separate_hands=self.low_memory)
+            if memory.allocator_limit:
+                info["allocator_limit_mib"] = memory.allocator_limit // MIB
+                info["allocator_free_mib"] = max(0, memory.allocator_limit - memory.reserved) // MIB
             info["driver_free_mib"] = (max(0, memory.driver_budget - memory.driver_usage) // MIB
                                        if memory.driver_budget else None)

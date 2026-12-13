@@ -407,6 +407,8 @@ export default Object.freeze({
   "sam.auto": "SAM バッチサイズを自動調整",
   "sam.memory_hint": "処理中の空き VRAM とシステムメモリに応じて調整",
   "progress.sam_range": "バッチ {min}～{max} フレーム",
+  "progress.sam_streaming": "省 VRAM（レイヤーごとに読み込み）",
+  "progress.sam_split": "左右の手を別々に処理",
   "progress.ram_free": "空きシステムメモリ {free} GiB",
   "server.sam_low_ram": "SAM に必要なシステムメモリが不足しています。メモリを解放してから再実行してください。",
   "server.sam_low_vram": "SAM に必要な VRAM が不足しています。VRAM を解放してから再実行してください。",

@@ -405,6 +405,8 @@ export default Object.freeze({
   "sam.auto": "Auto SAM batch size",
   "sam.memory_hint": "Adapts to available VRAM and system memory as the job runs",
   "progress.sam_range": "Batches of {min}–{max} frames",
+  "progress.sam_streaming": "Low VRAM (layer streaming)",
+  "progress.sam_split": "Hands processed separately",
   "progress.ram_free": "{free} GiB system memory available",
   "server.sam_low_ram": "SAM has too little system memory. Free some memory and rerun the job.",
   "server.sam_low_vram": "SAM has too little video memory. Free some video memory and rerun the job.",

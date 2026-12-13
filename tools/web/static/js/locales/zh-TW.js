@@ -407,6 +407,8 @@ export default Object.freeze({
   "sam.auto": "自動選擇 SAM 批次",
   "sam.memory_hint": "執行時依可用顯示記憶體和系統記憶體調整",
   "progress.sam_range": "批次 {min}–{max} 幀",
+  "progress.sam_streaming": "節省顯示記憶體（逐層載入）",
+  "progress.sam_split": "左右手分開處理",
   "progress.ram_free": "可用記憶體 {free} GiB",
   "server.sam_low_ram": "SAM 可用系統記憶體不足。釋放部分記憶體後重跑。",
   "server.sam_low_vram": "SAM 可用顯示記憶體不足。釋放部分顯示記憶體後重跑。",

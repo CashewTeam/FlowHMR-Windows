@@ -405,6 +405,8 @@ export default Object.freeze({
   "sam.auto": "自动选择 SAM 批次",
   "sam.memory_hint": "运行时按显存和系统内存余量调整",
   "progress.sam_range": "批次 {min}–{max} 帧",
+  "progress.sam_streaming": "省显存模式（逐层加载）",
+  "progress.sam_split": "左右手分开处理",
   "progress.ram_free": "可用内存 {free} GiB",
   "server.sam_low_ram": "SAM 可用系统内存不足。释放一些内存后重跑。",
   "server.sam_low_vram": "SAM 可用显存不足。释放一些显存后重跑。",

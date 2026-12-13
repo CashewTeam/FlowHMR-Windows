@@ -79,6 +79,27 @@ function legacyMessage(value) {
   return value;
 }
 
+export function samBatchLabel(batch, status) {
+  const free = Math.min(batch.free_mib, batch.driver_free_mib ?? Infinity, batch.allocator_free_mib ?? Infinity);
+  return [
+    "SAM",
+    batch.backend === "hybrid" ? t("sam.backend_hybrid")
+      : batch.backend === "xpu" ? t("sam.backend_xpu") : batch.backend === "cpu" ? "CPU" : "",
+    t(batch.reused ? "progress.sam_reused" : batch.requested == null ? "common.auto" : "common.manual"),
+    !batch.reused && batch.streaming ? t("progress.sam_streaming") : "",
+    !batch.reused && batch.separate_hands ? t("progress.sam_split") : "",
+    (status === "done" || batch.reused) && batch.min_batch < batch.max_batch
+      ? t("progress.sam_range", { min: batch.min_batch, max: batch.max_batch })
+      : batch.actual == null ? t("progress.sam_unrecorded") : t("progress.sam_actual", { frames: batch.actual }),
+    !batch.reused && !batch.shared_memory && batch.total_mib && Number.isFinite(free) ? t("progress.vram_free", {
+      free: (free / 1024).toFixed(1), total: (batch.total_mib / 1024).toFixed(1),
+    }) : "",
+    !batch.reused && batch.ram_free_mib != null
+      ? t("progress.ram_free", { free: (batch.ram_free_mib / 1024).toFixed(1) }) : "",
+    batch.retries && !batch.reused ? t("progress.sam_retries", { count: batch.retries }) : "",
+  ].filter(Boolean).join(" · ");
+}
+
 export function initProgress() {
   const list = $("stageList");
   let cameraJob = null, reportKey = null, requestedReport = null;
@@ -159,24 +180,7 @@ export function initProgress() {
 
   function renderBatch(batch, status) {
     const node = $("jobSamBatch");
-    if (batch) {
-      setText(node, () => [
-        "SAM",
-        batch.backend === "hybrid" ? t("sam.backend_hybrid")
-          : batch.backend === "xpu" ? t("sam.backend_xpu") : batch.backend === "cpu" ? "CPU" : "",
-        t(batch.reused ? "progress.sam_reused" : batch.requested == null ? "common.auto" : "common.manual"),
-        (status === "done" || batch.reused) && batch.min_batch < batch.max_batch
-          ? t("progress.sam_range", { min: batch.min_batch, max: batch.max_batch })
-          : batch.actual == null ? t("progress.sam_unrecorded") : t("progress.sam_actual", { frames: batch.actual }),
-        !batch.reused && !batch.shared_memory && batch.total_mib ? t("progress.vram_free", {
-          free: (Math.min(batch.free_mib, batch.driver_free_mib ?? Infinity) / 1024).toFixed(1),
-          total: (batch.total_mib / 1024).toFixed(1),
-        }) : "",
-        !batch.reused && batch.ram_free_mib != null
-          ? t("progress.ram_free", { free: (batch.ram_free_mib / 1024).toFixed(1) }) : "",
-        batch.retries && !batch.reused ? t("progress.sam_retries", { count: batch.retries }) : "",
-      ].filter(Boolean).join(" · "));
-    }
+    if (batch) setText(node, () => samBatchLabel(batch, status));
     show(node, !!batch);
   }
 

@@ -407,6 +407,8 @@ export default Object.freeze({
   "sam.auto": "SAM 배치 크기 자동 선택",
   "sam.memory_hint": "실행 중 사용 가능한 VRAM과 시스템 메모리에 따라 조정",
   "progress.sam_range": "배치 {min}–{max}프레임",
+  "progress.sam_streaming": "VRAM 절약 모드(레이어별 로드)",
+  "progress.sam_split": "양손 개별 처리",
   "progress.ram_free": "사용 가능한 시스템 메모리 {free} GiB",
   "server.sam_low_ram": "SAM에 필요한 시스템 메모리가 부족합니다. 메모리를 확보한 후 다시 실행하세요.",
   "server.sam_low_vram": "SAM에 필요한 VRAM이 부족합니다. VRAM을 확보한 후 다시 실행하세요.",

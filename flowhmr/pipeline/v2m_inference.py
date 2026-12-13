@@ -469,6 +469,7 @@ class V2MInferenceEngine:
         self.body_reference = body_reference
         self._staged_models = staged_models or {}
         self._active_stage = None
+        self._sam_placement = None
 
     @staticmethod
     def _body_reference(smpl_model_path, body_reference):
@@ -486,7 +487,7 @@ class V2MInferenceEngine:
         )
         return name, path
 
-    def _activate_stage(self, stage=None):
+    def _activate_stage(self, stage=None, *, adaptive_sam=False):
         if not self._staged_models:
             return
         stage = stage if stage in self._staged_models else None
@@ -495,14 +496,24 @@ class V2MInferenceEngine:
         if self._active_stage is not None:
             model, owner = self._staged_models[self._active_stage]
             model.to("cpu")
+            if self._sam_placement is not None:
+                self._sam_placement.restore()
+                self._sam_placement = None
             if owner is not None:
                 owner.device = torch.device("cpu")
             self._active_stage = None
-            torch.cuda.empty_cache()
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
         if stage is not None:
             model, owner = self._staged_models[stage]
             try:
-                model.to(self.device)
+                if adaptive_sam and stage == StageName.FEATURE_EXTRACT and self.device.type == "cuda":
+                    from flowhmr.utils.sam_placement import SAMPlacement
+
+                    self._sam_placement = SAMPlacement(model, self.device)
+                    self._sam_placement.load()
+                else:
+                    model.to(self.device)
             except Exception:
                 self._active_stage = stage  # Allow the worker to retry cleanup even after a partial move.
                 try:
@@ -524,7 +535,7 @@ class V2MInferenceEngine:
     def scene_sam(self):
         """Reuse the SAM model for scene sampling after per-person generation."""
         try:
-            self._activate_stage(StageName.FEATURE_EXTRACT)
+            self._activate_stage(StageName.FEATURE_EXTRACT, adaptive_sam=True)
             yield self.sam_extractor
         finally:
             self.release_stage()
@@ -650,6 +661,14 @@ class V2MInferenceEngine:
             free, total = torch.cuda.mem_get_info(device_obj)
             shared_gpu = uses_shared_memory(torch, device_obj)
             stage_models = shared_gpu or total <= 9 * 1024 ** 3 or free < 7 * 1024 ** 3
+            if not stage_models:
+                # WDDM and an allocator quota can be tighter than card-wide
+                # free VRAM, even on a large GPU. Check before loading weights.
+                from contextlib import closing
+                from flowhmr.utils.sam_batch import SAMBatchPlanner
+
+                with closing(SAMBatchPlanner(device_obj, 0)) as probe:
+                    stage_models = probe.snapshot().vram_room < 6 * 1024 ** 3
         if sam_cpu_backbone and (not shared_gpu or sam_device_ids):
             raise ValueError("Hybrid SAM requires a single Windows AMD integrated GPU")
         if shared_gpu or device_obj.type == "cpu":
@@ -1631,11 +1650,11 @@ class V2MInferenceEngine:
                             else f"SAM: {current}/{total} frames")
                     _pcb(StageName.FEATURE_EXTRACT, pct, desc)
 
-            self._activate_stage(StageName.FEATURE_EXTRACT)
+            adaptive_batch = sam_chunk_size is None
+            self._activate_stage(StageName.FEATURE_EXTRACT, adaptive_sam=adaptive_batch)
             estimator = getattr(self.sam_extractor, "estimator", None)
             sam_device = getattr(self.sam_extractor, "xpu_backbone_device", None) or torch.device(
                 getattr(estimator, "device", self.device))
-            adaptive_batch = sam_chunk_size is None
             if adaptive_batch and sam_device.type == "cuda":
                 with torch.cuda.device(sam_device):
                     torch.cuda.empty_cache()
@@ -1658,7 +1677,8 @@ class V2MInferenceEngine:
                 sam_args["masks"] = sam2_masks
             if estimator is not None:
                 def _batch_progress(info):
-                    changed = (info["actual"], info["retries"]) != (batch["actual"], batch["retries"])
+                    changed = any(info.get(key) != batch.get(key)
+                                  for key in ("actual", "retries", "streaming", "separate_hands"))
                     batch.update(info)
                     if changed:
                         if not feature_cached:
@@ -1667,10 +1687,13 @@ class V2MInferenceEngine:
                         print(f"  [sam] adaptive batch={batch['actual'] or batch['initial']}, "
                               f"{gpu_label}={batch.get('free_mib', '?')} MiB, "
                               f"driver headroom={batch.get('driver_free_mib', '?')} MiB, "
+                              f"usable={batch.get('room_mib', '?')} MiB, "
                               f"RAM available={batch['ram_free_mib']} MiB", flush=True)
 
                 if adaptive_batch:
                     sam_args.update(adaptive_batch=True, batch_cb=_batch_progress)
+                    if self._sam_placement is not None:
+                        sam_args["placement"] = self._sam_placement
                 sam_args["sam_hand_stride"] = sam_hand_stride
             elif sam_hand_stride != 1:
                 print("  [sam] WARNING: this SAM backend cannot sample hands sparsely; "
