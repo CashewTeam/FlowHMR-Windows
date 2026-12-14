@@ -26,10 +26,19 @@ def projection_check(camera, source_K, points, joints, eligible):
                 median_px=float(np.median(median[seen])) if seen.any() else None)
 
 
-def camera_coverage(camera):
+def camera_coverage(camera, report=None):
     total = len(camera.camera_valid)
     count = int(camera.camera_valid.sum())
-    return dict(status='complete' if count == total else 'partial' if count else 'unavailable',
+    extra = {}
+    if count < total and report and report.get('visible_ranges') is not None:
+        import numpy as np
+        motion = np.zeros(total, dtype=bool)
+        first = camera.track_start
+        for a, b in report['visible_ranges']:
+            motion[max(0,a-first):max(0,b-first)] = True
+        extra['missing_motion_ranges'] = [[a+first,b+first] for a,b in intervals(~motion)]
+        extra['camera_only_gaps'] = [[a+first,b+first] for a,b in intervals(motion & ~camera.camera_valid)]
+    return dict(status='complete' if count == total else 'partial' if count else 'unavailable', **extra,
                 valid_frames=count, total_frames=total,
                 interval_convention='half_open_source_frames',
                 missing_source_ranges=[[a+camera.track_start, b+camera.track_start]

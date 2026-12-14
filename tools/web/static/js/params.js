@@ -34,7 +34,7 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
   const hamerSamplingSupported = defaults?.hamer_stride != null;
   const handSmoothSlider = $("optHandSmooth"), handSmooth = $("optHandSmoothValue");
   const handSuppress = $("optHandSuppress");
-  const HAND_SUPPRESS = new Set(["off", "standard", "strong"]);
+  const HAND_SUPPRESS = new Set(["auto", "off", "standard", "strong"]);
   function syncHandSmooth() {
     const value = handSmooth.valueAsNumber;
     if (!Number.isFinite(value) || value < 0 || value > 50) return;
@@ -138,7 +138,7 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       handSmooth.value = 15;
     }
     syncHandSmooth();
-    handSuppress.value = HAND_SUPPRESS.has(p.hand_smooth_preset) ? p.hand_smooth_preset : "standard";
+    handSuppress.value = HAND_SUPPRESS.has(p.hand_smooth_preset) ? p.hand_smooth_preset : "auto";
     samHandStride.value = p.sam_hand_stride ?? 1;
     samBackend.value = p.sam_backend === "hybrid" ? "hybrid" : "gpu";
     syncHamer();
@@ -172,7 +172,7 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       hamer: !hamerButton.disabled && hamer.get(),
       hamer_stride: Number(hamerStride.value),
       hand_smooth_strength: Number(handSmooth.valueAsNumber),
-      hand_smooth_preset: HAND_SUPPRESS.has(handSuppress.value) ? handSuppress.value : "standard",
+      hand_smooth_preset: HAND_SUPPRESS.has(handSuppress.value) ? handSuppress.value : "auto",
       torso_opt: !torsoButton.disabled && torso.get(),
       crossing_opt: !$("optCrossing").disabled && crossing.get(),
       correction_preset: footLockPreset.value,
@@ -203,9 +203,10 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
   };
 
   let remembered = null, jobId = null;
+  let preferredHandPreset = defaults?.hand_smooth_preset ?? "auto";
   function preferencesForNewSource(prefs) {
     const mode = preferredCamera ?? defaultCamera;
-    return { ...defaults, ...prefs.params, correction_floor_m: null, static_camera: mode === "static",
+    return { ...defaults, ...prefs.params, hand_smooth_preset: preferredHandPreset, correction_floor_m: null, static_camera: mode === "static",
       vggt_interval: mode === "manual" ? (prefs.manualInterval ?? prefs.params.vggt_interval ?? 10) : 0 };
   }
   try {
@@ -214,6 +215,8 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       // Older versions saved "auto" with every edit, even if nobody selected it.
       const mode = Object.hasOwn(saved, "cameraMode") ? saved.cameraMode : cameraModeFor(saved.params);
       preferredCamera = CAMERA_MODES.includes(mode) && (Object.hasOwn(saved, "cameraMode") || mode !== "auto") ? mode : null;
+      const handPreset = saved.preferredHandPreset ?? saved.params.hand_smooth_preset;
+      if (HAND_SUPPRESS.has(handPreset)) preferredHandPreset = handPreset;
       apply(preferencesForNewSource(saved), null, saved);
       read({}, true);
       remembered = saved;
@@ -226,7 +229,7 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       const { correction_floor_m, ...params } = read({}, true);
       const manualBatch = samChunk.valueAsNumber;
       const manualInterval = stride.valueAsNumber;
-      remembered = { jobId, params, cameraMode: preferredCamera,
+      remembered = { jobId, params, cameraMode: preferredCamera, preferredHandPreset,
         manualBatch: Number.isSafeInteger(manualBatch) && manualBatch > 0 ? manualBatch : manualBatchDefault,
         manualInterval: Number.isInteger(manualInterval) && manualInterval >= 1 && manualInterval <= 120 ? manualInterval : 10,
       };
@@ -240,7 +243,11 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
     preferredCamera = cameraMode.value;
     rememberSettings();
   });
-  for (const input of [footLockPreset, hamerStride, samHandStride, samBackend, handSuppress]) input.addEventListener("change", rememberSettings);
+  handSuppress.addEventListener("change", () => {
+    preferredHandPreset = handSuppress.value;
+    rememberSettings();
+  });
+  for (const input of [footLockPreset, hamerStride, samHandStride, samBackend]) input.addEventListener("change", rememberSettings);
   for (const id of ["optPostprocess", "optHamer", "optTorso", "optCrossing", "optSamAuto"]) $(id).addEventListener("click", rememberSettings);
 
   const suggestCorrectionHeight = (report) => {
@@ -271,13 +278,19 @@ export function initParams(defaults, manualBatchDefault, hybridAvailable = false
       const draft = restoreDraft && remembered?.jobId === id ? remembered : null;
       apply({ ...params, ...draft?.params }, correction, draft);
     },
-    reset() { preferredCamera = null; apply(defaults || {}); rememberSettings(); },
+    reset() {
+      preferredCamera = null;
+      preferredHandPreset = defaults?.hand_smooth_preset ?? "auto";
+      apply(defaults || {});
+      rememberSettings();
+    },
     newSource() {
       jobId = null;
       if (remembered) {
         apply(preferencesForNewSource(remembered), null, remembered);
         return;
       }
+      handSuppress.value = preferredHandPreset;
       // A manual floor belongs to the previous video.
       correctionGround.value = "auto";
       correctionHeight.value = 0;

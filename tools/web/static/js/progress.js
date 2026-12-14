@@ -90,7 +90,8 @@ export function samBatchLabel(batch, status) {
     !batch.reused && batch.separate_hands ? t("progress.sam_split") : "",
     (status === "done" || batch.reused) && batch.min_batch < batch.max_batch
       ? t("progress.sam_range", { min: batch.min_batch, max: batch.max_batch })
-      : batch.actual == null ? t("progress.sam_unrecorded") : t("progress.sam_actual", { frames: batch.actual }),
+      : batch.actual == null ? t("progress.sam_unrecorded")
+      : t(batch.actual === 1 ? "progress.sam_single" : "progress.sam_actual", { frames: batch.actual }),
     !batch.reused && !batch.shared_memory && batch.total_mib && Number.isFinite(free) ? t("progress.vram_free", {
       free: (free / 1024).toFixed(1), total: (batch.total_mib / 1024).toFixed(1),
     }) : "",

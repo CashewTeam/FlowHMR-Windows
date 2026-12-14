@@ -69,7 +69,7 @@ def load_paired_result(directory):
         if embedded is None and report.get('camera_sha256', camera_hash) != camera_hash:
             raise InvalidCameraArtifact('摄像机文件已损坏，请重新恢复摄像机。')
         camera = Camera.load(BytesIO(payload))
-        report.update(camera_sha256=camera_hash, quality=camera_quality(report), coverage=camera_coverage(camera))
+        report.update(camera_sha256=camera_hash, quality=camera_quality(report), coverage=camera_coverage(camera, report))
         return camera, report
     except InvalidCameraArtifact:
         raise
@@ -129,7 +129,7 @@ def save_npz(path, **values):
 def publish_camera(folder, camera, report, *, check=lambda: None, preserve_previous=False):
     """Replace the camera and its source report together as one validated NPZ."""
     path = Path(folder) / 'camera.npz'
-    published = dict(report, publication_id=uuid4().hex, coverage=camera_coverage(camera),
+    published = dict(report, publication_id=uuid4().hex, coverage=camera_coverage(camera, report),
                      quality=camera_quality(report))
     published.pop('camera_sha256', None)
     paired_json = _serialize_json(published)
@@ -237,14 +237,14 @@ def _check_retry_result(directory, camera, report):
     if not quality['degraded']:
         return
     old = previous['quality']
-    if old['degraded']:
-        # A detected cut can change shot IDs. Compare the same previously
-        # available source frames so added coverage and renumbering are safe.
-        current_fallback = np.isin(camera.shot_ids[relative], quality['fallback_shots'])
-        old_fallback = np.isin(old_camera.shot_ids[old_camera.camera_valid], old['fallback_shots'])
-        if not np.any(current_fallback & ~old_fallback):
-            return
-    if old['status'] != 'unknown':
+    if old['status'] == 'unknown':
+        return
+    # Compare previously available source frames even when every previous
+    # shot had image gravity. A fallback in a newly recovered shot does not
+    # change the gravity of an existing shot. IDs may change after a cut.
+    current_fallback = np.isin(camera.shot_ids[relative], quality['fallback_shots'])
+    old_fallback = np.isin(old_camera.shot_ids[old_camera.camera_valid], old['fallback_shots'])
+    if np.any(current_fallback & ~old_fallback):
         raise ValueError('重新计算仍未取得更可靠的画面重力，已保留上一次可用的摄像机。')
 
 
@@ -308,8 +308,7 @@ def _generation_observations(sidecar, boxes, K, first):
         return None
 
 
-def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, check, notify, *, seed=None):
-    import cv2
+def _cached_observations(folder, valid, identity):
     target, proof = folder / 'observations.npz', folder / 'observations.json'
     try:
         meta = json.loads(proof.read_text(encoding='utf8'))
@@ -318,10 +317,58 @@ def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, 
             with np.load(target, allow_pickle=False) as z:
                 points = z['points']
                 if points.shape == (len(valid), 70, 3) and np.isfinite(points[valid]).all():
-                    notify('已复用人物观测，动作保持不变', 45)
-                    return points, True
+                    return points
     except (OSError, ValueError, KeyError, BadZipFile):
         pass
+    return None
+
+
+def registered_shot_inputs(folder, video, shots, first, hw, boxes, valid, support, check):
+    """Read the complete camera-side evidence if legacy generation used different cuts.
+
+    Never mix the generation-side lens with points measured on another
+    partition. A cache miss here must not trigger model loading or overwrite
+    gravity measurements belonging to the final camera.
+    """
+    try:
+        meta = json.loads((folder / 'gravity.json').read_text(encoding='utf8'))['identity']
+        if meta['shots'] != shots or meta['first'] != first:
+            return None
+        rt = np.empty((len(valid), 4, 4), np.float32)
+        K = np.empty((len(valid), 3, 3), np.float32)
+        for shot in shots:
+            check()
+            a, b = shot['start'], shot['end']
+            lo, hi = first+a, first+b-1
+            with np.load(folder / f'raw_{lo}_{hi}.npz', allow_pickle=False) as z:
+                if (not np.array_equal(z['frame_range'], [lo, hi]) or str(z['k_space']) != 'original_frame'
+                        or not np.array_equal(z['image_size_hw'], hw)):
+                    return None
+                rt[a:b], K[a:b] = z['camera_RT'], z['K']
+        if (array_digest(rt) != meta['RT'] or array_digest(K) != meta['K']
+                or not np.isfinite(rt).all() or not np.isfinite(K).all()):
+            return None
+        identity = dict(video_sha256=file_revision_digest(video), boxes=array_digest(boxes), K=meta['K'],
+                        valid=array_digest(valid), first=first, method='upstream_scene_keypoints_body_70_v1')
+        if identity['video_sha256'] != meta['video'] or identity['boxes'] != meta.get('person_boxes'):
+            return None
+        if not np.array_equal(support, valid):
+            identity['observation_support'] = array_digest(support)
+        points = _cached_observations(folder, support, identity)
+        if points is not None:
+            return rt, K, points
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, BadZipFile):
+        pass
+    return None
+
+
+def _observations(folder, video, boxes, K, valid, first, acquire_sam, identity, check, notify, *, seed=None):
+    import cv2
+    target, proof = folder / 'observations.npz', folder / 'observations.json'
+    points = _cached_observations(folder, valid, identity)
+    if points is not None:
+        notify('已复用人物观测，动作保持不变', 45)
+        return points, True
     points = np.full((len(valid), 70, 3), np.nan)
     if seed is not None:
         points[valid] = seed[valid]
@@ -377,7 +424,7 @@ def _saved_boxes(directory, first, count):
 
 
 def _refine_fixed_path(video, folder, camera, report, rt, K, joints, points, boxes, shots,
-                       eligible, valid, device, release_cuda, check, notify):
+                       eligible, valid, device, release_cuda, check, notify, framing_support=None):
     """Use installed weights only. The action's camera mode remains independent."""
     if boxes is None:
         return camera
@@ -415,7 +462,28 @@ def _refine_fixed_path(video, folder, camera, report, rt, K, joints, points, box
 
     return refine_fixed_shots(video, camera, report, rt, K, joints, points, boxes, shots, eligible, valid,
                               estimate=estimate if use_vggt else None, measure_gravity=measure,
-                              check=check, notify=notify)
+                              check=check, notify=notify, framing_support=framing_support)
+
+
+def refine_camera_projection(camera, K, points, joints, eligible, report, *, check,
+                             exported_joints=None, framed_before_wrists=False):
+    """Use a reproducible fit before wrist IK and measure the actual delivered pose."""
+    from .framing import refine_framing
+    from .projection_refinement import refine_projection
+
+    report['projection_check'] = projection_check(camera, K, points, joints, eligible)
+    camera = refine_projection(camera, K, points, joints, eligible, report, check=check)
+    separate_arms = exported_joints is not None and exported_joints is not joints
+    # A legacy wrist pass used a different camera. Protect the alignment of
+    # those existing wrists when deciding whether a translation is acceptable.
+    actual = exported_joints if separate_arms and not framed_before_wrists else joints
+    if actual is not joints:
+        report['projection_check'] = projection_check(camera, K, points, actual, eligible)
+    camera = refine_framing(camera, K, points, actual, eligible, report, check=check,
+                             aligned_arms=actual is not joints)
+    if separate_arms and framed_before_wrists:
+        report['projection_check'] = projection_check(camera, K, points, exported_joints, eligible)
+    return camera
 
 
 def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambda: None,
@@ -435,11 +503,15 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
     joints = np.fromfile(path, dtype='<f4').reshape(info['frames'], 52, 3)
     with np.load(directory / 'motion.npz', allow_pickle=False) as z:
         valid = validity(z.get('valid_frames'), len(joints))
+    exported_joints = joints
+    framed_before_wrists = False
     try:
         with np.load(directory / 'input/camera_arm_reference.npz', allow_pickle=False) as z:
             original_arms = z['joints']
             if (str(z['motion_sha256']) == motion_hash and original_arms.shape == (len(joints), 4, 3)
                     and np.isfinite(original_arms[valid]).all()):
+                framed_before_wrists = bool(z.get('framed_before_wrists', False))
+                joints = joints.copy()
                 joints[:, 18:22] = original_arms
     except (OSError, ValueError, KeyError, BadZipFile):
         pass
@@ -564,7 +636,9 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
     camera, report = recover_camera(rt, K, joints, points, valid, shots, hw,
         gravity=gravity, track_start=first, check=check, notify=notify, observation_support=support,
         image_continuity=continuity, shot_images=shot_images, joined=bool(job.get('track_fragments')),
-        shot_edge_limit=30 if job.get('shot_linking_report') else 9, register_cutaways=register)
+        shot_edge_limit=30 if job.get('shot_linking_report') else 9, register_cutaways=register,
+        joined_fragments=job.get('track_fragments') or (),
+        verify_missing=support_source == 'detected_frames' and video.is_file())
     partial_runs = [row['source_frames'] for row in report['shots']
                     if 'partial_body_validated' in row.get('labels', ())]
     if partial_runs and shot_images is not None:
@@ -580,11 +654,26 @@ def build_camera(directory, job, inspection, acquire_sam, device, *, check=lambd
         camera, evidence = recover_entry_exit(video, camera, rt, boxes, valid, shot_images, report, check)
         if evidence:
             report.setdefault('background_alignment', []).extend(evidence)
+    if (shot_images is not None and not job['params'].get('static_camera')
+            and not camera.camera_valid.all() and not job.get('track_fragments')
+            and any('cropped_body_validated' in row.get('labels', ()) for row in report['shots'])):
+        from .crop_rotation import continue_crop_rotation
+
+        camera, evidence = continue_crop_rotation(
+            video, camera, rt, boxes if boxes is not None else _saved_boxes(directory, first, len(joints)),
+            valid, support, shot_images, report, check)
+        if evidence:
+            report.setdefault('background_alignment', []).extend(evidence)
     if job['params'].get('static_camera') and video.is_file():
+        framing_support = None
+        if support_source == 'detected_frames':
+            framing_support = eligible if shot_images is None else eligible & shot_images
         camera = _refine_fixed_path(video, folder, camera, report, rt, K, joints, points,
             boxes if boxes is not None else _saved_boxes(directory, first, len(joints)),
-            shots, eligible, valid, device, release_cuda or nullcontext, check, notify)
-    report['projection_check'] = projection_check(camera, K, points, joints, eligible)
+            shots, eligible, valid, device, release_cuda or nullcontext, check, notify,
+            framing_support=framing_support)
+    camera = refine_camera_projection(camera, K, points, joints, eligible, report, check=check,
+                                      exported_joints=exported_joints, framed_before_wrists=framed_before_wrists)
     visible_ranges = (job.get('fragment_stitching') or {}).get('visible_ranges')
     if visible_ranges is not None:
         report['visible_ranges'] = visible_ranges

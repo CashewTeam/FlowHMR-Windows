@@ -342,6 +342,7 @@ def _matching_clothing(video, candidate, check, *, same_shot=False):
     cap = cv2.VideoCapture(str(video))
     distances = []
     patches = {}
+    centers = {}
 
     def histogram(indices):
         samples = []
@@ -361,16 +362,22 @@ def _matching_clothing(video, candidate, check, *, same_shot=False):
             if same_shot:
                 # Within a single shot, also distinguish light and dark
                 # garments that share the same chroma.
-                from scipy.ndimage import gaussian_filter
-                hist = cv2.calcHist([colors], [0,1,2], None, [8,12,12], [0,256]*3)
-                # A changing viewing angle moves shaded cloth across bin edges.
-                hist = gaussian_filter(hist, sigma=.6).reshape(-1,1)
+                samples.append(clothing_histogram(colors))
+                width = colors.shape[1]
+                centers[index] = colors[:, width//4:3*width//4].copy()
                 patches[index] = cv2.resize(image[y1:y2, x1:x2], (64,96), interpolation=cv2.INTER_AREA)[:,4:-4]
             else:
                 hist = cv2.calcHist([colors], [1, 2], None, [12, 12], [64, 192, 64, 192])
-            if hist.sum():
-                samples.append(hist/hist.sum())
+                if hist.sum():
+                    samples.append(hist/hist.sum())
         return np.mean(samples, axis=0) if len(samples) >= 2 else None
+
+    def clothing_histogram(colors):
+        from scipy.ndimage import gaussian_filter
+        hist = cv2.calcHist([colors], [0,1,2], None, [8,12,12], [0,256]*3)
+        # A changing viewing angle moves shaded cloth across bin edges.
+        hist = gaussian_filter(hist, sigma=.6).reshape(-1,1)
+        return hist / hist.sum()
 
     try:
         for frame in candidate["cut_handoffs"]:
@@ -400,5 +407,27 @@ def _matching_clothing(video, candidate, check, *, same_shot=False):
             return False
         if similarity >= .94 and cv2.absdiff(a, b).mean() < 10.:
             return True
-        return distances[0] <= .22
+        if distances[0] <= .22:
+            return True
+        # A side view can expose the changing background on both sides of
+        # the torso. Require spatial agreement and the same colour threshold
+        # on its central half. Never bypass the full-crop rejection above.
+        if similarity < .65 or distances[0] > .27:
+            return False
+        def central_histogram(indices):
+            # Give more weight to the frames closest to the handoff. A fast
+            # rotation can change the visible clothing over five frames.
+            samples, weights = [], []
+            for distance, index in enumerate(indices, 1):
+                if index in centers:
+                    samples.append(clothing_histogram(centers[index]))
+                    weights.append(1. / distance)
+            if len(samples) < 3:
+                return None
+            return np.average(samples, axis=0, weights=weights).astype(np.float32)
+
+        left = central_histogram(range(i-1, i-6, -1))
+        right = central_histogram(range(i, i+5))
+        return (left is not None and right is not None
+                and cv2.compareHist(left, right, cv2.HISTCMP_BHATTACHARYYA) <= .22)
     return bool(distances and max(distances) <= .50 and np.median(distances) <= .36)

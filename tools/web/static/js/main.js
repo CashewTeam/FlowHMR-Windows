@@ -7,6 +7,7 @@ import { initParams } from "./params.js";
 import { initProgress } from "./progress.js";
 import { initPersonSelect } from "./person-select.js";
 import { initPreview } from "./preview.js";
+import { createOverlayLoader } from "./preview-overlay.js";
 import { initHistory } from "./history.js";
 import { initViewer } from "./viewer.js";
 import { initLayout } from "./layout.js";
@@ -72,6 +73,7 @@ document.addEventListener("click", (event) => {
 const progress = initProgress();
 const person = initPersonSelect(bus);
 const preview = initPreview(bus);
+const loadOverlay = createOverlayLoader(api.getPreviewOverlay, preview.setOverlays);
 const viewer = initViewer(preview);
 window.addEventListener('flowhmr:server-update', event => {
   if (event.detail.kind === 'viewer_command') {
@@ -275,6 +277,7 @@ function resetJobView() {
   loadedResult = null;
   currentRevision = null;
   person.reset();
+  void loadOverlay(null);
   preview.setTrack(null);
   viewer.clear();
   trim.clear();
@@ -364,6 +367,7 @@ async function poll() {
     : job.loading_models ? "job.model_loading"
     : "job.generating"));
   preview.showJob(api.videoUrl(id, job.has_preview_video, job.has_annotated_video), () => jobLabel(job));
+  void loadOverlay(job);
   person.update(job);
   trim.setSource(job.source_frames);
   trim.setEditable(!ACTIVE.has(job.status));

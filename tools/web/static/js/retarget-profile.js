@@ -52,6 +52,42 @@ for (const side of [0, 1]) for (let digit = 0; digit < 5; digit++) {
   partOrder.push([20 + side, i, i + 1, i + 2]);
 }
 
+// Resolve a helper to the bound bone that controls that part of the limb.
+// Work in bind space: a projected overlap alone can be two different arms.
+export function correctionTargets(bones, map) {
+  const mapped = new Set(map.filter(id => bones[id]));
+  const targets = new Map();
+  const samePivot = (a, b) => bones[a].position.every((v, i) => Math.abs(v - bones[b].position[i]) < 1e-5);
+  for (const id of mapped) targets.set(id, id);
+
+  for (const tip of mapped) {
+    const helpers = [];
+    let head = bones[tip].parent;
+    while (bones[head] && !mapped.has(head) && helpers.length < bones.length) {
+      helpers.push(head);
+      head = bones[head].parent;
+    }
+    for (const id of helpers) {
+      // A shoulder cancel bone can share the upper arm's pivot. A twist
+      // bone partway to the elbow instead belongs to the upper arm shaft.
+      const owner = samePivot(id, tip) ? tip : head;
+      if (!mapped.has(owner)) continue;
+      if (targets.has(id) && targets.get(id) !== owner) targets.set(id, null);
+      else targets.set(id, owner);
+    }
+  }
+
+  // PMX may distribute a twist across sibling bones or duplicate a leg
+  // chain with rotation grants. Only follow a known driver on the same limb.
+  for (const [id, bone] of bones.entries()) {
+    const driver = bone.rotationDriver;
+    if (driver == null || targets.has(id)) continue;
+    const owner = targets.get(driver);
+    if (owner != null && (bone.parent === owner || samePivot(id, driver))) targets.set(id, owner);
+  }
+  return targets;
+}
+
 export function jointFitsChain(profile, bones, kind, joint) {
   const map=profile.map, index=map[joint];
   if(!bones[index])return false;
@@ -131,6 +167,7 @@ export function targetSkeleton(asset, mesh, { frames = false } = {}) {
   if (kind === "pmx") return asset.rest.bones.map((b) => ({
     name:b.name, nameEn:b.nameEn, parent:b.parent, position:b.worldPosition, movable:!!(b.pmx?.flags & 4),
     ikEffector:b.pmx?.ik?.effector ?? -1,
+    rotationDriver:b.pmx?.grant?.affectRotation && b.pmx.grant.ratio>0 ? b.pmx.grant.parentIndex : null,
     ...(frames ? { orientation:b.worldQuaternion,
       translationOrientation:asset.rest.bones[b.parent]?.worldQuaternion ?? meshFrame,
     } : {}),

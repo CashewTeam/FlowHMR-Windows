@@ -154,10 +154,11 @@ def _quality_mask(errors, span, holdout, previous, missing):
 
 
 def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, shots,
-                       eligible, valid, *, estimate, measure_gravity, check, notify):
+                       eligible, valid, *, estimate, measure_gravity, check, notify, framing_support=None):
     """Replace a fixed shot only with a track supported by background and body evidence."""
     import cv2
     from .background_camera import _features
+    from .background_edges import long_edge, edge_shift
 
     if boxes is None:
         return camera
@@ -168,6 +169,10 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
     matcher = cv2.BFMatcher(cv2.NORM_L2)
     cap = cv2.VideoCapture(str(video))
     candidates = {}
+    rejected = {r['shot'] for r in report['shots'] if framing_support is not None
+                and 'incompatible_observation_fragments' in r.get('labels', ())}
+    displacement_by_run = {}
+    edge_by_run = {}
     proposal_rt, proposal_K = raw_rt.copy(), K.copy()
     try:
         for shot in shots:
@@ -199,7 +204,9 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
             if moderate:
                 continue
             sampled = np.unique(np.linspace(a,b-1,min(15,b-a)).round().astype(int))
-            pictures = []
+            pictures, edges = [], []
+            need_edges = (shot['id'] in rejected and camera.camera_valid[sl].any()
+                          and np.count_nonzero(eligible[sl] & ~camera.camera_valid[sl]) >= 14)
             for frame in sampled:
                 check()
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(camera.track_start+frame))
@@ -207,9 +214,17 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
                 box = boxes[frame]
                 pictures.append(_features(image, box, K[frame], detector)
                                 if ok and np.isfinite(box).all() else None)
+                if need_edges:
+                    edges.append(long_edge(image, box, K[frame]) if ok and np.isfinite(box).all() else None)
             threshold = .010 * np.hypot(*hw)
             displacement = _background_shift(pictures, matcher, threshold)
             if displacement < threshold:
+                if need_edges:
+                    for start, end in intervals(valid[sl]):
+                        lo, hi = a+start, a+end
+                        shift = edge_shift([e for t,e in zip(sampled, edges) if lo <= t < hi], threshold)
+                        if shift >= threshold:
+                            edge_by_run[lo, hi] = shift
                 if camera.camera_valid[sl].all() and eligible[sl].all():
                     from .pivot_camera import reframed_path
                     try:
@@ -219,6 +234,14 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
                     if reframed is not None:
                         proposal_rt[sl], candidates[shot['id']] = reframed
                 continue
+            if shot['id'] in rejected:
+                for start, end in intervals(valid[sl]):
+                    lo, hi = a+start, a+end
+                    local = [picture for t, picture in zip(sampled, pictures) if lo <= t < hi]
+                    shift = (displacement if len(local) == len(pictures)
+                             else _background_shift(local, matcher, threshold))
+                    if shift >= threshold:
+                        displacement_by_run[lo, hi] = shift
             notify(f'反求镜头 {shot["id"]+1} 的推拉与转向', 96)
             background = None
             if estimate is not None:
@@ -244,10 +267,11 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
                 candidates[shot['id']] = dict(background, matched_displacement_px=displacement)
     finally:
         cap.release()
-    if not candidates:
+    if not candidates and not rejected:
         return camera
 
-    gravity = measure_gravity(proposal_rt, proposal_K, [shot for shot in shots if shot['id'] in candidates])
+    selected = [shot for shot in shots if shot['id'] in candidates]
+    gravity = measure_gravity(proposal_rt, proposal_K, selected) if selected else {}
     final_rt, final_K, coverage = camera.RT.copy(), camera.K.copy(), camera.camera_valid.copy()
     accepted = []
     for shot in shots:
@@ -296,9 +320,70 @@ def refine_fixed_shots(video, camera, report, raw_rt, K, joints, points, boxes, 
                 previous['superseded'] = True
         report['shots'].append(details)
         accepted.append(details)
+    # A failed full similarity can still have sufficient image evidence
+    # for a constrained framing curve. Keep any accepted background solve.
+    from .consensus_camera import recover_framing
+    from .camera_extensions import bracketed_runs, extend_travel
+    approved = {row['shot'] for row in accepted}
+    for shot in shots:
+        sid = shot['id']
+        if sid not in rejected:
+            continue
+        a, b = shot['start'], shot['end']
+        for start, stop in intervals(valid[a:b]):
+            lo, hi = start+a, stop+a
+            sl = slice(lo, hi)
+            # A measured shift from another motion interval cannot justify
+            # introducing travel on this side of an unobserved gap.
+            edge = edge_by_run.get((lo, hi), 0.)
+            displacement = displacement_by_run.get((lo, hi), edge)
+            try:
+                framed = None
+                if sid not in approved:
+                    framed = recover_framing(K[sl], joints[sl], points[sl], framing_support[sl], hw,
+                                              final_rt[sl], coverage[sl], displacement, check,
+                                              strict_edges=bool(edge))
+                if framed is None and (sid in approved or displacement):
+                    framed = extend_travel(final_K[sl], K[sl], joints[sl], points[sl],
+                        framing_support[sl], hw, final_rt[sl], coverage[sl], check, measured=sid in approved)
+            except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+                continue
+            if framed is None:
+                continue
+            mask, path, proof = framed
+            if edge:
+                proof['background_edge_shift_px'] = edge
+            idx = lo + np.flatnonzero(mask)
+            final_rt[idx], coverage[idx] = path[mask], True
+            details = dict(shot=sid, source_frames=[lo,hi], labels=['framing_validated'],
+                           gravity_source='image' if sid in approved else 'body_consensus', **proof,
+                           valid_ranges=[[lo+x,lo+y] for x,y in intervals(mask)])
+            report['shots'].append(details)
+            accepted.append(details)
+        if sid not in approved:
+            for start, stop in intervals(valid[a:b]):
+                lo, hi = start+a, stop+a
+                sl = slice(lo,hi)
+                try:
+                    patches = list(bracketed_runs(final_rt[sl], final_K[sl], joints[sl], target[sl],
+                        visible[sl], span[sl], framing_support[sl], coverage[sl], hw, check))
+                except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+                    continue
+                for ids, path, proof in patches:
+                    idx = lo+ids
+                    final_rt[idx], coverage[idx] = path, True
+                    ranges = intervals(np.isin(np.arange(hi-lo), ids))
+                    details = dict(shot=sid, source_frames=[int(idx[0]),int(idx[-1])+1],
+                        labels=['framing_validated'], method='bracketed_poses',
+                        gravity_source='body_consensus', **proof,
+                        valid_ranges=[[lo+x,lo+y] for x,y in ranges])
+                    report['shots'].append(details)
+                    accepted.append(details)
     if not accepted:
         return camera
-    report['camera_path_refinement'] = dict(method='shot_trajectory_with_background_and_body_validation',
-                                            accepted_shots=[row['shot'] for row in accepted])
+    method = ('shot_trajectory_with_background_and_body_validation' if approved
+              else 'held_out_smooth_translation')
+    report['camera_path_refinement'] = dict(method=method,
+                                            accepted_shots=sorted({row['shot'] for row in accepted}))
     report['shots'].sort(key=lambda row: row['source_frames'][0])
     return replace(camera, RT=final_rt, K=final_K, camera_valid=coverage)

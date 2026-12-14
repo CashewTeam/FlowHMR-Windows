@@ -361,7 +361,7 @@ class Sam3DTokenExtractor:
             raise ValueError("extract_video_tokens only supports inference_type='full'")
         if use_mask and (_hand_boxes_only or hand_boxes_out is not None):
             raise ValueError("Hand boxes require the batched SAM path")
-        if observations_out is not None and (use_mask or _hand_boxes_only):
+        if observations_out is not None and use_mask:
             raise ValueError("Body observations require the batched SAM token path")
         batch_size = self.frame_batch_size if frame_batch_size is None else frame_batch_size
         if type(batch_size) is not int or batch_size < 1:
@@ -578,7 +578,7 @@ class Sam3DTokenExtractor:
         return stacked
 
     def extract_video_hand_boxes(self, video_path, **kwargs) -> np.ndarray:
-        """Recover original-frame left/right boxes without recomputing hand tokens."""
+        """Recover boxes and optional body landmarks without recomputing hand tokens."""
         return self.extract_video_tokens(video_path, _hand_boxes_only=True, **kwargs).numpy()
 
     @torch.no_grad()

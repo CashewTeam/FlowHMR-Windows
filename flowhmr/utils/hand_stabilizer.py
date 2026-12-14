@@ -205,13 +205,13 @@ def zero_phase_lowpass(
     nyq = 0.5 * fps
     wn = np.clip(cutoff_hz / max(nyq, 1e-6), 1e-3, 0.95)
     b, a = butter(order, wn, btype="low", analog=False)
-    padlen = 3 * (max(len(a), len(b)) - 1)
+    padlen = 3 * max(len(a), len(b))
 
-    if T <= padlen + 1:
+    if T <= padlen:
         padded = np.pad(signal, ((1, 1), (0, 0)), mode="edge")
         return 0.25 * padded[:-2] + 0.5 * padded[1:-1] + 0.25 * padded[2:]
 
-    return filtfilt(b, a, signal, axis=0)
+    return filtfilt(b, a, signal, axis=0, padlen=padlen)
 
 
 def stabilize_hand_bboxes(
@@ -545,7 +545,7 @@ def whittaker_smooth_irls(
     infer_mask: Optional[np.ndarray] = None,
     lam: float = 15.0,
     irls_iters: int = 2,
-    irls_delta: float = 0.25,
+    irls_delta: Union[float, np.ndarray] = 0.25,
     w_min: float = 0.05,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -586,7 +586,7 @@ def smooth_hamer_hand_pose(
     sharpness_scores: Optional[ArrayLike] = None,
     infer_mask: Optional[ArrayLike] = None,
     irls_iters: int = 2,
-    irls_delta: float = 0.25,
+    irls_delta: Union[float, np.ndarray] = 0.25,
 ) -> Tuple[ArrayLike, np.ndarray]:
     """
     在 6D 连续旋转空间对 HaMeR 输出的局部手部姿态做多重门控 + IRLS Whittaker 平滑，

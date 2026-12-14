@@ -8,6 +8,16 @@ const batch = {
   free_mib: 4096, driver_free_mib: 2048, allocator_free_mib: 512, total_mib: 8192,
 };
 
+test('a single SAM frame uses singular text and a range still uses the range message', () => {
+  for (const [id, catalog] of Object.entries(catalogs)) assert.ok(catalog['progress.sam_single'], id);
+  assert.equal(catalogs.en['progress.sam_single'], 'Actual batch: {frames} frame');
+  assert.equal(catalogs.fr['progress.sam_single'], 'Lot réel : {frames} image');
+  assert.ok(samBatchLabel(batch, 'running').includes(t('progress.sam_single', { frames: 1 })));
+  assert.ok(samBatchLabel({ ...batch, actual: 2 }, 'running').includes(t('progress.sam_actual', { frames: 2 })));
+  assert.ok(samBatchLabel({ ...batch, min_batch: 1, max_batch: 3 }, 'done')
+    .includes(t('progress.sam_range', { min: 1, max: 3 })));
+});
+
 test('SAM shows the actual low memory mode and tightest free memory budget', () => {
   const text = samBatchLabel(batch, 'running');
   assert.ok(text.includes(t('progress.vram_free', { free: '0.5', total: '8.0' })));

@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 from flowhmr.core.math.geometry import rot6d_to_rotation_matrix, rotation_matrix_to_rot6d
 from flowhmr.utils.hand_stabilizer import (
     compute_occlusion_confidence,
+    compute_relative_resolution_weights,
     scatter_and_smooth_hamer_pose,
     select_hamer_keyframes,
     smooth_hamer_hand_pose,
@@ -18,6 +19,7 @@ from flowhmr.utils.hand_stabilizer import (
 )
 
 PRESETS = {
+    "auto": dict(adaptive=True, use_occlusion=True, irls_iters=2, irls_delta=0.25, w_min=0.03, overlap=0.15),
     # off: keep the lam smoothing but do not add occlusion weights / IRLS reweighting.
     "off": dict(use_occlusion=False, irls_iters=0, irls_delta=0.25, w_min=0.06, overlap=0.25),
     "standard": dict(use_occlusion=True, irls_iters=2, irls_delta=0.25, w_min=0.06, overlap=0.25),
@@ -59,6 +61,36 @@ def _joints_from_output(output, smpl_mesh):
     return np.concatenate(result)
 
 
+def _auto_hand_weights(box, other, span, settings):
+    """Per-frame confidence and robust fit threshold, independently for each hand."""
+    floor = settings["w_min"]
+    valid = (box[:, 2:] > box[:, :2]).all(axis=1)
+    confidence = compute_occlusion_confidence(
+        box, other, overlap_thresh=settings["overlap"], w_min=floor)
+    confidence[~valid] = floor
+
+    # A crop that jumps away and back travels further than a smooth pass
+    # through the same endpoints. Normalize the detour by local hand size.
+    center = (box[:, :2] + box[:, 2:]) * 0.5
+    steps = np.linalg.norm(np.diff(center, axis=0), axis=1)
+    direct = np.linalg.norm(center[2:] - center[:-2], axis=1)
+    detour = np.maximum(0.0, steps[1:] + steps[:-1] - direct) * 0.5
+    size = np.maximum(1.0, (span[:-2] + span[2:]) * 0.5)
+    reliable = valid[:-2] & valid[1:-1] & valid[2:]
+    # Ignore minor reversals and avoid penalizing neighbours of missing boxes.
+    jitter = np.where(reliable, np.maximum(0.0, detour / size - 0.2), 0.0)
+    confidence[1:-1] /= 1.0 + (jitter / 0.5) ** 2
+    confidence = np.clip(confidence, floor, 1.0)
+
+    # Resolution also enters the fit's base weight. Use it only to tune the
+    # outlier threshold here so small hands aren't downweighted twice.
+    resolution = compute_relative_resolution_weights(span, w_min=floor)
+    quality = (np.minimum(confidence, resolution) - floor) / (1.0 - floor)
+    strong = PRESETS["strong"]["irls_delta"]
+    standard = PRESETS["standard"]["irls_delta"]
+    return confidence, strong + quality * (standard - strong)
+
+
 def _hand_context(output, boxes, smpl_mesh, fps, settings):
     joints = _joints_from_output(output, smpl_mesh)
     width = float(max(1.0, boxes[..., 2].max()))
@@ -72,7 +104,11 @@ def _hand_context(output, boxes, smpl_mesh, fps, settings):
         velocity = (np.gradient(wrist_positions, axis=0) * fps
                     if len(joints) > 1 else np.zeros_like(wrist_positions))
         hands.append(dict(info=info, velocity=velocity, wrist=wrist))
-    if settings["use_occlusion"]:
+    if settings.get("adaptive"):
+        for side, hand in enumerate(hands):
+            hand["occlusion"], hand["irls_delta"] = _auto_hand_weights(
+                boxes[:, side], boxes[:, 1 - side], hand["info"]["proj_span"], settings)
+    elif settings["use_occlusion"]:
         for side in (0, 1):
             hands[side]["occlusion"] = compute_occlusion_confidence(
                 hands[side]["info"]["bboxes_xyxy"], hands[1 - side]["info"]["bboxes_xyxy"],
@@ -84,22 +120,27 @@ def _hand_context(output, boxes, smpl_mesh, fps, settings):
     return hands
 
 
-def _load_boxes(hand_boxes_path, frames):
+def _load_boxes(hand_boxes_path, frames, *, allow_gaps=False):
     path = Path(hand_boxes_path)
     if not path.is_file():
         return None
     boxes = np.load(path, allow_pickle=False)
-    if boxes.shape != (frames, 2, 4) or not np.isfinite(boxes).all():
+    if boxes.shape != (frames, 2, 4):
         return None
+    finite = np.isfinite(boxes).all(axis=-1)
+    if not finite.all():
+        if not allow_gaps:
+            return None
+        boxes[~finite] = 0
     valid = (boxes[..., 2] > boxes[..., 0]) & (boxes[..., 3] > boxes[..., 1])
     return boxes if valid.any() else None
 
 
 def select_hamer_mask(output, hand_boxes_path, smpl_mesh, *, fps=30.0, skip_thresh=0.25,
-                      max_skip_gap=10, max_occ_skip_gap=30, preset="standard"):
+                      max_skip_gap=10, max_occ_skip_gap=30, preset="auto"):
     """Choose frames worth running HaMeR on; returns (T, 2) bool and a small report."""
     frames = output["rot6d"].shape[1]
-    boxes = _load_boxes(hand_boxes_path, frames)
+    boxes = _load_boxes(hand_boxes_path, frames, allow_gaps=preset == "auto")
     if boxes is None or smpl_mesh is None:
         return np.ones((frames, 2), bool), {"status": "all", "reason": "no hand boxes"}
     settings = PRESETS.get(preset, PRESETS["standard"])
@@ -125,7 +166,7 @@ def masked_hand_boxes(hand_boxes_path, mask):
     return boxes
 
 
-def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0, preset="standard",
+def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0, preset="auto",
                             fps=30.0, infer_mask=None, sparse=None):
     """Smooth both hands, optionally from a sparse HaMeR result (infer_mask/sparse)."""
     started = time.monotonic()
@@ -139,7 +180,7 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
     frames = output["rot6d"].shape[1]
     if frames < 3:
         return output, {"status": "unavailable", "reason": "too few frames to smooth"}
-    boxes = _load_boxes(hand_boxes_path, frames)
+    boxes = _load_boxes(hand_boxes_path, frames, allow_gaps=preset == "auto")
     if boxes is None:
         return output, {"status": "unavailable", "reason": "missing/invalid hand boxes"}
     settings = PRESETS[preset]
@@ -158,7 +199,7 @@ def stabilize_final_fingers(output, hand_boxes_path, smpl_mesh, *, strength=15.0
         kwargs = dict(lam=strength, v_low=0.35, sigma_v=0.85,
                       w_min=settings["w_min"], proj_span=hand["info"]["proj_span"],
                       occlusion_weights=hand["occlusion"], irls_iters=settings["irls_iters"],
-                      irls_delta=settings["irls_delta"])
+                      irls_delta=hand.get("irls_delta", settings["irls_delta"]))
         if sparse_ok:
             used = infer_mask[:, side] & np.asarray(sparse["valid"])[:, side]
             inferred = int(used.sum())

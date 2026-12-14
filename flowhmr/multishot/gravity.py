@@ -6,6 +6,23 @@ MEASUREMENT_REVISION = 3
 MAX_DISPERSION_DEG = 8.
 
 
+def _stable_bases(seed, B, S, D, R, device='cpu'):
+    """Give every image the same initial NMF basis without reseeding the process."""
+    import torch
+    rng = torch.Generator(device='cpu').manual_seed(seed)
+    bases = torch.rand((S, D, R), device='cpu', generator=rng)
+    return torch.nn.functional.normalize(bases.to(device), dim=1).repeat(B, 1, 1)
+
+
+def _stabilize_calibration(model):
+    # The pinned inference package draws new CPU bases even in eval mode.
+    # Adapt just this instance. Leave other models and the vendor files intact.
+    from functools import partial
+    from geocalib.modules import NMF2D
+    for seed, layer in enumerate(m for m in model.modules() if isinstance(m, NMF2D)):
+        layer._build_bases = partial(_stable_bases, seed)
+
+
 def _unit(x):
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12)
 
@@ -22,7 +39,9 @@ def _consensus(directions, uncertainty):
     neighbors = _degrees(directions @ directions.T) <= 4.
     chosen = neighbors[np.argmax(neighbors @ weights)]
     up = _unit(np.average(directions[chosen], axis=0, weights=weights[chosen]))
-    supported = (chosen.sum() >= max(4, .5 * len(directions))
+    # When the first measurements disagree, a one-vote majority is too
+    # fragile to lock the camera tilt for the whole shot.
+    supported = (chosen.sum() >= max(4, .6 * len(directions))
                  and float(np.median(uncertainty[chosen])) <= .09)
     return up, chosen, supported
 
@@ -103,6 +122,14 @@ def _line_evidence(prior, frames):
     return (fit(frames) if supported else None), details
 
 
+def _valid_measurement(row):
+    up = np.asarray(row['mean_world_up'])
+    dispersion = row['dispersion_max_deg']
+    return (up.shape == (3,) and np.isclose(np.linalg.norm(up), 1., atol=1e-4)
+            and isinstance(dispersion, (float, int)) and 0 <= dispersion <= 180
+            and isinstance(row['sampled_source_frames'], list) and bool(row['sampled_source_frames']))
+
+
 def image_gravity(video, rt, K, shots, first, folder, device, check, notify, *, diagnostics=None,
                   observation_support=None, person_boxes=None):
     from .runtime import digest, array_digest, save_json
@@ -111,12 +138,6 @@ def image_gravity(video, rt, K, shots, first, folder, device, check, notify, *, 
     diagnostic = diagnostics if diagnostics is not None else {}
     diagnostic.update(status='unavailable', source_revision=setup.SOURCE_REVISION)
     check()
-    reason = setup.readiness(device, verify=True)
-    if reason:
-        diagnostic['reason'] = reason
-        notify('画面重力不可用，采用人物与地面估计：' + reason, 50)
-        return {}
-    weights = model_files.resolve_model(model_files.GEOCALIB)
     diagnostic['model_sha256'] = model_sources.PUBLIC_ASSETS['geocalib'][0].sha256
     cache = folder / 'gravity.json'
     identity = dict(video=digest(video), RT=array_digest(rt), K=array_digest(K), first=first,
@@ -129,10 +150,23 @@ def image_gravity(video, rt, K, shots, first, folder, device, check, notify, *, 
     try:
         old = json.loads(cache.read_text(encoding='utf8'))
         if old['identity'] == identity:
-            diagnostic.update(status='measured', cache_reused=True)
-            return {int(k): v for k, v in old['shots'].items()}
-    except (OSError, ValueError, KeyError):
+            # A verified measurement is usable even on a machine where the
+            # optional model can no longer be loaded. Require a complete cache.
+            expected = {int(shot['id']) for shot in shots if observation_support is None
+                        or np.any(observation_support[shot['start']:shot['end']])}
+            cached = {int(k): row for k, row in old['shots'].items()}
+            if cached.keys() == expected and all(_valid_measurement(row) for row in cached.values()):
+                diagnostic.update(status='measured', cache_reused=True)
+                return cached
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         pass
+    check()
+    reason = setup.readiness(device, verify=True)
+    if reason:
+        diagnostic['reason'] = reason
+        notify('画面重力不可用，采用人物与地面估计：' + reason, 50)
+        return {}
+    weights = model_files.resolve_model(model_files.GEOCALIB)
     model, cap = None, None
     result = {}
     try:
@@ -142,6 +176,7 @@ def image_gravity(video, rt, K, shots, first, folder, device, check, notify, *, 
         check()
         notify('估计画面重力方向', 48)
         model = GeoCalib(weights=str(weights)).to(device).eval()
+        _stabilize_calibration(model)
         cap = cv2.VideoCapture(str(video))
         detector = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
 

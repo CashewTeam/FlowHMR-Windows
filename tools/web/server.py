@@ -402,7 +402,7 @@ DEFAULT_PARAMS = {
     "correction_floor_m": None, "correction_preset": "strong",
     "sole_fit": True, "sole_fit_strength": SOLE_FIT_REFERENCE_STRENGTH,
     "smoothing_frames": 0.12, "hamer": False, "hamer_stride": 1,  # 0.04 on the 0–1 slider
-    "hand_smooth_strength": 15.0, "hand_smooth_preset": "standard",
+    "hand_smooth_strength": 15.0, "hand_smooth_preset": "auto",
     "torso_opt": False, "crossing_opt": False,
 }
 
@@ -506,8 +506,8 @@ def parse_params(src, base=None):
     if not math.isfinite(hand_smooth_strength) or not 0.0 <= hand_smooth_strength <= 50.0:
         raise UserMessage("手部平滑强度须为 0 到 50 的数字。", "param_hand_smooth")
     hand_smooth_preset = src.get("hand_smooth_preset", base["hand_smooth_preset"])
-    if hand_smooth_preset not in ("off", "standard", "strong"):
-        raise UserMessage("遮挡与颤动抑制须选择关闭、标准或强力。", "param_hand_smooth_preset")
+    if hand_smooth_preset not in ("auto", "off", "standard", "strong"):
+        raise UserMessage("遮挡与颤动抑制须选择自动、关闭、标准或强力。", "param_hand_smooth_preset")
 
     vggt_interval = number("vggt_interval", int, 0, 120)
     return {
@@ -2562,6 +2562,17 @@ def api_person_thumb(job_id, index):
     if not os.path.exists(path):
         abort(404)
     return send_file(path, mimetype="image/jpeg", conditional=True)
+
+
+@app.get("/api/jobs/<job_id>/preview-overlay")
+def api_preview_overlay(job_id):
+    """Optional source-pixel measurements, independent of the 3D viewer and track boxes."""
+    from flowhmr.multishot.preview_overlay import preview_overlay
+
+    job = get_job(job_id)
+    response = jsonify(preview_overlay(job_dir(job_id), job))
+    response.cache_control.no_store = True
+    return response
 
 
 @app.route("/api/jobs/<job_id>/track")

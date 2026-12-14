@@ -60,7 +60,7 @@ Workflow: [inference.md](inference.md).
 | `--postprocess` | off | Enable RGBMocap contact planning and anatomical IK ([installation](install.md#optional-post-processing)) |
 | `--vggt_interval` | `1` | Run camera estimation on every N-th frame; applies only when static camera is off |
 | `--static_camera` | off | Skip VGGT and use a fixed camera with approximate intrinsics; no VGGT weights required |
-| `--sam_chunk_size` | `16` | Frames per SAM body batch; hand batch is automatically twice this size |
+| `--sam_chunk_size` | automatic | Adapts to available memory. Pass a positive integer to fix the body batch size. |
 | `--sam_hand_stride` | `1` | Decode the two SAM hand decoders on one seeded frame per N frames and interpolate the rest; `2`/`4` speed up SAM at a small finger-detail cost |
 | `--overwrite` | off | Recompute cached video preprocessing, detection, camera, and SAM features |
 

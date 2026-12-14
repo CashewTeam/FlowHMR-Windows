@@ -100,15 +100,15 @@ def parse_args():
                         "use 10-30 for long videos or limited GPU memory; ignored with --static_camera")
     p.add_argument("--static_camera", action="store_true",
                    help="skip VGGT for a fixed camera; use a constant pose and default intrinsics")
-    p.add_argument("--sam_chunk_size", type=int, default=16,
-                   help="frames per SAM body batch; hand batch is twice this size (default: 16)")
+    p.add_argument("--sam_chunk_size", type=int, default=None,
+                   help="manual frames per SAM body batch (default: automatically adapt to available memory)")
     p.add_argument("--sam_hand_stride", type=int, default=1, choices=(1, 2, 4),
                    help="decode SAM hand decoders on one seeded frame per N frames and "
                         "linearly interpolate the rest (1 = every frame, default)")
     p.add_argument("--overwrite", action="store_true",
                    help="recompute cached detection / camera / SAM features")
     args = p.parse_args()
-    if args.sam_chunk_size < 1:
+    if args.sam_chunk_size is not None and args.sam_chunk_size < 1:
         p.error("--sam_chunk_size must be a positive integer")
     return args
 

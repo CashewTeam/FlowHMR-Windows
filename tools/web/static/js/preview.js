@@ -1,18 +1,29 @@
 // "Video preview" card: plays the local file before upload / the job video afterwards and
-// overlays person boxes on a canvas (all candidates while choosing, the tracked person after).
+// overlays selection boxes, measured landmarks and the paired motion on the same canvas.
 import { $, show, personColor } from "./utils.js";
 import { message as m, setText } from "./i18n.js";
+import { drawPose, overlayMatches } from "./preview-overlay.js";
 
 export function initPreview(bus) {
   const video = $("previewVideo");
   const canvas = $("previewCanvas");
   const stage = $("previewBox");
   const ctx = canvas.getContext("2d");
+  const toggle = $("previewOverlays");
+  const preference = "flowhmr-preview-overlays";
+  try { toggle.checked = localStorage.getItem(preference) !== "off"; } catch { /* session only */ }
+  toggle.addEventListener("change", () => {
+    try { localStorage.setItem(preference, toggle.checked ? "on" : "off"); } catch { /* session only */ }
+    // Re-enable at the current time, even after playing with callbacks suspended.
+    presentedFrame = null;
+    refreshOverlay();
+  });
   const noHover = window.matchMedia("(any-hover: none)");
   let localUrl = null;
   let candidates = [];      // [{frames, boxes, ...}] while waiting for a pick
   let selected = new Set(), previewIndex = null;
   let tracks = [];         // {start, end, boxes, person} for each reconstructed track
+  let overlays = [], presentedFrame = null;
   let locked = null;        // {candidate, index} once the person is confirmed
   let pickable = false;
   let muteBeforePicking = null, candidateLoop = null, previewPending = false;
@@ -47,6 +58,7 @@ export function initPreview(bus) {
     if (originRequest !== null) video.cancelVideoFrameCallback(originRequest);
     if (mediaRequest !== null) video.cancelVideoFrameCallback(mediaRequest);
     originRequest = mediaRequest = null;
+    presentedFrame = null;
     origin = null;
   }
 
@@ -69,6 +81,9 @@ export function initPreview(bus) {
   }
 
   function setSource(src, { local = false } = {}) {
+    overlays = [];
+    show("previewToggle", false);
+    show("previewLegend", false);
     if (localUrl && src !== localUrl) { URL.revokeObjectURL(localUrl); localUrl = null; }
     if (local) localUrl = src;
     clearTimeout(retryTimer);
@@ -126,6 +141,9 @@ export function initPreview(bus) {
     video.removeAttribute("src");
     video.load();
     candidates = []; tracks = []; selected.clear(); previewIndex = null; locked = null;
+    overlays = [];
+    show("previewToggle", false);
+    show("previewLegend", false);
     show("previewBox", false);
     syncControls();
     showPreviewIssue("");
@@ -185,9 +203,16 @@ export function initPreview(bus) {
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+    // Candidate boxes are the selection UI and must stay interactive.
+    const choosing = candidates.length > 0;
+    show("previewToggle", !!baseSrc && !choosing && !!(tracks.length || locked || overlays.length));
+    const f = presentedFrame ?? Math.max(0, clock.frameAt(video.currentTime));
+    const poses = clock.ready && !choosing ? overlays.filter(data => overlayMatches(data, video)) : [];
+    show("previewLegend", poses.length > 0);
+    show("previewProjection", poses.some(data => data.projected?.[f - data.start]?.some(Boolean)));
+    if (!choosing && !toggle.checked) return;
     const L = layout();
     if (!L) return;
-    const f = Math.max(0, clock.frameAt(video.currentTime));
     if (candidates.length) {
       candidates.forEach((c, i) => {
         const b = boxAt(c, f);
@@ -208,16 +233,29 @@ export function initPreview(bus) {
       const b = boxAt(locked.candidate, f);
       if (b) drawBox(L, b, "#10b981", `#${locked.index + 1} ✓`, true);
     }
+    for (const pose of poses) drawPose(ctx, L, pose, f);
+    if (poses.length && !video.paused && !video.requestVideoFrameCallback) refreshOverlay();
   }
 
   function refreshOverlay() {
     if (!drawRequest) drawRequest = requestAnimationFrame(draw);
-    const tracking = candidates.length > 0 || tracks.length > 0 || locked;
+    watchVideoFrames();
+  }
+
+  function watchVideoFrames() {
+    const tracking = candidates.length > 0 || (toggle.checked && (tracks.length > 0 || locked || overlays.length > 0));
     if (tracking && !video.paused && video.requestVideoFrameCallback) {
-      if (mediaRequest === null) mediaRequest = video.requestVideoFrameCallback(() => {
+      if (mediaRequest === null) mediaRequest = video.requestVideoFrameCallback((_, frame) => {
         mediaRequest = null;
+        // Use the timestamp of the image sent to the compositor. currentTime
+        // can already be ahead of that image by the next animation frame.
+        if (clock.ready && !video.seeking && !video.paused) {
+          presentedFrame = Math.round(clock.positionAt(frame.mediaTime));
+        }
         loopCandidate();
-        refreshOverlay();
+        if (drawRequest) cancelAnimationFrame(drawRequest);
+        draw();
+        watchVideoFrames();
       });
     } else if (mediaRequest !== null) {
       video.cancelVideoFrameCallback(mediaRequest);
@@ -261,6 +299,9 @@ export function initPreview(bus) {
   }
   video.addEventListener("timeupdate", loopCandidate);
   video.addEventListener("ended", loopCandidate);
+  for (const event of ["seeking", "seeked", "pause", "ended"]) {
+    video.addEventListener(event, () => { presentedFrame = null; });
+  }
   for (const event of ["loadeddata", "emptied", "seeked", "timeupdate", "play", "pause"]) {
     video.addEventListener(event, refreshOverlay);
   }
@@ -319,6 +360,11 @@ export function initPreview(bus) {
     },
     setTrack(t) { tracks = t ? [t] : []; refreshOverlay(); },
     setTracks(items) { tracks = items; refreshOverlay(); },
+    setOverlays(items) {
+      overlays = items;
+      if (!items.length) show("previewLegend", false);
+      refreshOverlay();
+    },
     clear,
     video,
     clock,

@@ -155,7 +155,8 @@ def _continue_shot_edges(rt, K, joints, result, image_size_hw, start, end, obser
 def recover_camera(rt, K, joints, points, valid, shots, image_size_hw, *,
                    gravity=None, track_start=0, check=lambda: None,
                    notify=lambda message, progress: None, observation_support=None, image_continuity=None,
-                   shot_images=None, shot_edge_limit=9, register_cutaways=None, joined=False):
+                   shot_images=None, shot_edge_limit=9, register_cutaways=None, joined=False,
+                   joined_fragments=(), verify_missing=False):
     """Return camera and diagnostic report without mutating any caller array.
 
 Shot bounds are track-relative, half-open. Approved archived gravity is an
@@ -242,14 +243,15 @@ back to the long-window body orientation and ground constraint.
         check()
         notify(f'对齐原片机位 · {i+1}/{len(fit_segments)}', 65 + 25*i/max(1, len(fit_segments)))
         unsupported = np.zeros(n, dtype=bool)
+        gravity_ok = False
         try:
-            if (a,b) not in initials:
-                raise ValueError('人物朝向观测不可用。')
-            initial = initials[a,b]
             g = (gravity or {}).get(sid, {})
             up = np.asarray(g.get('mean_world_up', [0, 0, 0]), dtype=float)
             gravity_ok = (up.shape == (3,) and np.isfinite(up).all() and np.linalg.norm(up) > .5
                           and (float(g.get('dispersion_max_deg', 0)) <= MAX_DISPERSION_DEG or g.get('reviewed_input', False)))
+            if (a,b) not in initials:
+                raise ValueError('人物朝向观测不可用。')
+            initial = initials[a,b]
             if not gravity_ok:
                 up = fallback_up[a,b]
             rawscale = scales.get((a, b))
@@ -359,6 +361,10 @@ back to the long-window body orientation and ground constraint.
                         if not recovered:
                             torso = result['inside'][:, np.isin(SM, [1, 2, 16, 17])].sum(1) >= 3
                             if torso.sum() < .5 * len(torso):
+                                if gravity_ok and not joined and not np.allclose(rt[a:b], rt[a], atol=1e-6):
+                                    from .partial_camera import recover_cropped_run
+                                    recovered = recover_cropped_run(rt[a:b], K[a:b], joints[a:b], points[a:b],
+                                        usable[a:b], image_size_hw, up, check=check)
                                 report['error'] = (
                                     f'原视频第 {track_start+a+1}–{track_start+b} 帧中，仅 {int(torso.sum())} 个检测帧'
                                     '能同时看到至少三个肩、髋关节，无法可靠对齐相机。'
@@ -370,9 +376,13 @@ back to the long-window body orientation and ground constraint.
                             camera_valid[indices] = True
                             recovered_range = [int(indices[0]), int(indices[-1])+1]
                             verified['training_frames'] = [a+f for f in verified['training_frames']]
+                            if 'seed_frames' in verified:
+                                verified['seed_frames'] = [a+f for f in verified['seed_frames']]
+                            label = 'partial_body_validated' if not run else 'independent_body_validated'
+                            if verified['method'].startswith('cropped_body_'):
+                                label = 'cropped_body_validated'
                             rows.append(dict(shot=sid, source_frames=recovered_range,
-                                labels=['partial_body_validated' if not run else 'independent_body_validated',
-                                        'temporal_gate_skipped_sparse'],
+                                labels=[label, 'temporal_gate_skipped_sparse'],
                                 gravity_source=report['gravity_source'], **verified))
                         continue
                 report['labels'].extend(['one_similarity_across_observation_gaps', 'temporal_gate_skipped_sparse'])
@@ -404,9 +414,62 @@ back to the long-window body orientation and ground constraint.
                     aligned[lo:hi] = path
                     continued[lo:hi] = True
         except (ValueError, np.linalg.LinAlgError) as exc:
-            rows.append(dict(shot=sid, source_frames=[a, b], labels=['failed'], error=str(exc)))
+            rows.append(dict(shot=sid, source_frames=[a, b], labels=['failed'], error=str(exc),
+                             gravity_source='image' if gravity_ok else 'body_long_window_and_ground'))
+    # Only an explicit, disjoint join can justify changing the world
+    # origin after a real gap in the observations.
+    if joined and joined_fragments:
+        from .partial_camera import recover_joined_runs
+        for row in list(rows):
+            common = 'one_similarity_across_observation_gaps' in row['labels']
+            if not common and 'failed' not in row['labels']:
+                continue
+            a, b = row['source_frames']
+            sid = row['shot']
+            g = (gravity or {}).get(sid, {})
+            up = g.get('mean_world_up') if row['gravity_source'] == 'image' else fallback_up.get((a,b))
+            if up is None:
+                continue
+            scale = scales.get((a, b), prior)
+            extra = recover_joined_runs(rt, K, joints, points, usable, camera_valid | continued,
+                image_size_hw, np.asarray(up), scale if .1 < scale < 1000 else prior, joined_fragments,
+                track_start, a, b, check=check, common_path=aligned if common else None)
+            for indices, path, verified in extra:
+                aligned[indices] = path
+                camera_valid[indices] = True
+                rows.append(dict(shot=sid, source_frames=[int(indices[0]), int(indices[-1])+1],
+                    labels=['joined_fragment_validated', 'temporal_gate_skipped_sparse'],
+                    gravity_source=row['gravity_source'], **verified))
     check()
     camera_valid |= continued
+    if verify_missing and observation_support is not None:
+        from .consensus_camera import missing_runs
+
+        for failure in list(rows):
+            if 'incompatible_observation_fragments' not in failure['labels']:
+                continue
+            start, stop = failure['source_frames']
+            # A real motion gap separates independent generation coordinates.
+            # Loss of detector support alone never starts a new camera.
+            for left, right in intervals(valid[start:stop]):
+                lo, hi = start+left, start+right
+                if hi-lo < 14 or camera_valid[lo:hi].all():
+                    continue
+                s = slice(lo, hi)
+                eligible = usable[s].copy()
+                if shot_images is not None:
+                    eligible &= shot_images[s]
+                for indices, path, proof in missing_runs(rt[s], K[s], joints[s], points[s], eligible,
+                        aligned[s], camera_valid[s].copy(), image_size_hw, check):
+                    ids_new = lo + indices
+                    aligned[ids_new] = path
+                    camera_valid[ids_new] = True
+                    rows.append(dict(shot=failure['shot'],
+                        source_frames=[int(ids_new[0]), int(ids_new[-1])+1],
+                        labels=['consensus_validated', 'temporal_gate_skipped_sparse'],
+                        gravity_source=(failure['gravity_source'] if proof['method']=='same_verified_fixed_pivot'
+                                        else 'body_consensus'),
+                        **{**proof, 'training_frames': [lo+t for t in proof['training_frames']]}))
     if not camera_valid.any():
         incompatible = next((row['error'] for row in rows
                              if 'incompatible_observation_fragments' in row['labels']), None)

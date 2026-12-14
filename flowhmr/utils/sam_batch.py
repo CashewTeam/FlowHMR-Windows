@@ -275,9 +275,23 @@ class SAMBatchPlanner:
         print("  [sam] using CPU crops and separate hand passes to save VRAM", flush=True)
 
     def stream_weights(self, placement):
-        if placement is None or placement.streaming or not placement.stream(self):
+        if placement is None:
             return False
-        self.info["streaming"] = True
+        if placement.streaming:
+            if not placement.repack(self):
+                return False
+            self.info["repacked"] = True
+        elif placement.park_inactive is not None and not self.shared_gpu:
+            # One-way transition. Re-snapshot before deciding whether SAM
+            # itself needs streaming. Never re-commit the preceding batch.
+            placement.park_inactive()
+            placement.park_inactive = None
+            self.release_cache()
+            self.info["parked_inactive"] = True
+        elif placement.stream(self):
+            self.info["streaming"] = True
+        else:
+            return False
         # Measure a single frame again after changing resident weights.
         self.last_good = self.vram_per_crop = self.vram_per_frame = 0
         return True
@@ -307,7 +321,13 @@ class SAMBatchPlanner:
             info.update(actual=count, min_batch=min(count, info.get("min_batch", count)),
                         max_batch=max(count, info.get("max_batch", count)))
         info["ram_free_mib"] = memory.ram_free // MIB
-        if self.gpu and not memory.vram_unreported:
+        # Quotas can be lifted during a job. Report only the current snapshot.
+        info.pop("allocator_limit_mib", None)
+        info.pop("allocator_free_mib", None)
+        if memory.vram_unreported:
+            for field in ("free_mib", "total_mib", "room_mib", "driver_free_mib"):
+                info.pop(field, None)
+        elif self.gpu:
             info.update(free_mib=memory.vram_free // MIB, total_mib=memory.vram_total // MIB)
             info.update(room_mib=memory.vram_room // MIB, separate_hands=self.low_memory)
             if memory.allocator_limit:

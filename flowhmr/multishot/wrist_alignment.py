@@ -127,17 +127,90 @@ def _bounded_arm_weights(delta, accepted, limit=1.):
     return weights
 
 
-def _continuous_arm_solution(local, delta, accepted, joints, world, parent, camera, observed, error, shot_ids, check):
+def _smooth_arm_updates(delta, accepted, shots):
+    """Filter the extra rotations only, without mixing observations across gaps or cuts."""
+    # Limit flips before filtering so a rejected turn cannot pull its neighbors
+    # around. The final FK pass will check the filtered proposal again.
+    updates = delta * _bounded_arm_weights(delta, accepted)[:, None, None]
+    for lo, hi in shots:
+        for start, end in intervals(accepted[lo:hi]):
+            part = updates[lo+start:lo+end]
+            part[:] = gaussian_filter1d(part, 1., axis=0, mode='nearest')
+    return updates
+
+
+def _limit_curve(delta, accepted, limit):
+    # After the world-space fit the turns are already smooth. Only clip
+    # violating pairs, e.g. where an observation failed the reprojection check.
+    weights = np.where(accepted, limit, 0.)
+    for _ in range(12):
+        step = np.diff(delta * weights[:, None, None], axis=0)
+        ratio = np.linalg.norm(step, axis=-1).max(axis=1) / (ARM_UPDATE_STEP + ARM_BLEND_STEP)
+        if np.all(ratio <= 1.):
+            return weights
+        scale = np.maximum(np.r_[1., ratio], np.r_[ratio, 1.])
+        weights /= np.maximum(1., scale * 1.001)
+    return _bounded_arm_weights(delta, accepted, weights)
+
+
+def _continuous_arm_solution(local, delta, accepted, joints, world, parent, camera, observed, error, shot_ids,
+                             check, *, measured=None):
+    """Compare complete trajectories. Two zero frames isolate second differences."""
+    from .arm_curve import fit_curve
+
+    args = (accepted, joints, world, parent, camera, observed, error, shot_ids, check)
+    original = _verify_arm_solution(local, delta, *args)
+    if measured is None or accepted.sum() < 3:
+        return original
+    bone = np.einsum('tnji,tnj->tni', world, np.diff(joints, axis=1))
+    curve = fit_curve(local, delta, accepted, joints, parent, bone, shot_ids,
+                      WRIST_CORRECTION_ACCEL, ARM_UPDATE_STEP + ARM_BLEND_STEP, check)
+    if curve is None:
+        return original
+    candidate = _verify_arm_solution(local, curve, *args, fitted=True)
+    # Evaluate against original pixels even for a short bridged dropout.
+    costs = []
+    for frames, rotations, _ in (original, candidate):
+        residual = np.linalg.norm(project(camera.RT, camera.K, joints[:, 1:])[0] - measured, axis=2)
+        if len(frames):
+            top = parent[frames] @ rotations[:, 0]
+            elbow = joints[frames, 0] + np.einsum('tij,tj->ti', top, bone[frames, 0])
+            wrist = elbow + np.einsum('tij,tj->ti', top @ rotations[:, 1], bone[frames, 1])
+            uv, _ = project(camera.RT[frames], camera.K[frames], np.stack([elbow, wrist], axis=1))
+            residual[frames] = np.linalg.norm(uv - measured[frames], axis=2)
+        costs.append(residual)
+    use = np.zeros_like(accepted)
+    active = np.flatnonzero(accepted)
+    for group in np.split(active, np.flatnonzero(np.diff(active) > 2) + 1):
+        good = group[np.isfinite(measured[group]).all((1, 2))]
+        if not len(good):
+            continue
+        base, trial = [cost[good] for cost in costs]
+        if (np.max(trial[:, 1]) <= np.max(base[:, 1]) + 1.e-4
+                and np.mean(trial[:, 1]) < np.mean(base[:, 1])
+                and np.mean(trial) <= np.mean(base)):
+            use[group] = True
+    keep = [~use[original[0]], use[candidate[0]]]
+    merged = [np.concatenate((a[keep[0]], b[keep[1]])) for a, b in zip(original, candidate)]
+    order = np.argsort(merged[0])
+    return tuple(values[order] for values in merged)
+
+
+def _verify_arm_solution(local, delta, accepted, joints, world, parent, camera, observed, error, shot_ids, check, *, fitted=False):
     """Accept a wrist fit only when it is spatially and temporally consistent."""
     bone = np.einsum('tnji,tnj->tni', world, np.diff(joints, axis=1))
     budget = WRIST_CORRECTION_ACCEL * np.linalg.norm(bone[1:-1], axis=-1).sum(axis=1)
     within = ((shot_ids[1:-1] >= 0) & (shot_ids[:-2] == shot_ids[1:-1]) & (shot_ids[1:-1] == shot_ids[2:]))
+    cuts = np.r_[0, np.flatnonzero(shot_ids[:-1] != shot_ids[1:]) + 1, len(joints)]
+    shots = list(zip(cuts[:-1], cuts[1:]))
+    if not fitted:
+        delta = _smooth_arm_updates(delta, accepted, shots)
     accepted = accepted.copy()
     limit = np.ones(len(joints))
     displacement = np.zeros((len(joints), 3))
     while accepted.any():
         check()
-        weight = _bounded_arm_weights(delta, accepted, limit)
+        weight = (_limit_curve if fitted else _bounded_arm_weights)(delta, accepted, limit)
         frames = np.flatnonzero(weight > 0)
         scaled = delta[frames] * weight[frames, None, None]
         rotations = Rotation.from_rotvec(scaled.reshape(-1, 3)).as_matrix().reshape(-1, 2, 3, 3) @ local[frames]
@@ -158,16 +231,15 @@ def _continuous_arm_solution(local, delta, accepted, joints, world, parent, came
         if not len(spikes):
             return frames, rotations, after
 
-        # Reduce the offending three-frame update together and taper its edges.
-        # Test the next prediction with forward kinematics before saving it.
+        # A sharp dip in the weight creates another acceleration peak at its
+        # edges. Smooth the reduction within this shot before the next FK pass.
         ratio = .8 * budget[spikes] / accel[spikes]
-        centers = spikes + 1
         taper = np.ones(len(joints))
-        for offset, power in ((-3,.25), (-2,.5), (-1,1.), (0,1.), (1,1.), (2,.5), (3,.25)):
-            indices = np.clip(centers + offset, 0, len(joints)-1)
-            nearby = shot_ids[indices] == shot_ids[centers]
-            np.minimum.at(taper, indices[nearby], ratio[nearby] ** power)
-        limit *= taper
+        for offset in range(3):
+            np.minimum.at(taper, spikes + offset, ratio)
+        for lo, hi in shots:
+            if np.any(taper[lo:hi] < 1.):
+                limit[lo:hi] *= gaussian_filter1d(taper[lo:hi], 1.5, mode='nearest')
         accepted &= limit >= .005
     return np.empty(0, dtype=int), np.empty((0, 2, 3, 3)), np.empty(0)
 
@@ -245,6 +317,8 @@ def correct_wrists(poses, joints, absolute, parents, points, original_K, camera,
         accepted = np.zeros(len(poses), dtype=bool)
         pred, depths = project(camera.RT,camera.K,chain)
         observed = _arm_pixels(original_K, evidence)
+        measured_pixels = observed[:, 1:].copy()
+        measured_pixels[~support] = np.nan
         valid = (support & camera.camera_valid & np.isfinite(observed).all((1,2))
                  & (evidence[:,:,2]>.1).all(1) & (depths>.1).all(1))
         valid &= ((observed[:,2]>[1,1])&(observed[:,2]<[w-1,h-1])).all(1)
@@ -261,11 +335,18 @@ def correct_wrists(poses, joints, absolute, parents, points, original_K, camera,
                 camera.camera_valid[lo:hi], original_K[lo:hi], span[lo:hi])
             measured = _continuous_wrist_observations(observed[lo:hi], pred[lo:hi], measured, span[lo:hi])
             error = np.linalg.norm(pred[lo:hi, 2] - observed[lo:hi, 2], axis=1)
-            # Weight measurements by local shoulder support. Close views can
-            # show meaningful wrist errors well below a tenth of the arm span.
+            # A bent arm can miss the elbow even when the wrist is close.
+            # Require a visible neighboring elbow to corroborate the residual.
             local_span = np.maximum(span[lo:hi], 1.)
             shoulder_support = np.clip((.45 - shoulder_error[lo:hi] / local_span) / .25, 0., 1.)
-            weight = np.clip((error / local_span - .04) / .18, 0., 1.)
+            elbow_uv = observed[lo:hi, 1]
+            visible = ((elbow_uv > [1, 1]) & (elbow_uv < [w-1, h-1])).all(1)
+            elbow_error = np.linalg.norm(pred[lo:hi, 1] - elbow_uv, axis=1) / local_span
+            elbow_error = np.where(measured & visible, elbow_error, 0.)
+            neighbor = np.maximum(np.r_[0., elbow_error[:-1]], np.r_[elbow_error[1:], 0.])
+            signal = error / local_span
+            signal = np.where(signal > .04, np.maximum(signal, np.minimum(elbow_error, neighbor)), signal)
+            weight = np.clip((signal - .04) / .18, 0., 1.)
             weight = .98 * weight * weight * (3 - 2 * weight) * shoulder_support
             for start,end in intervals(measured):
                 if end-start < 2:
@@ -303,7 +384,7 @@ def correct_wrists(poses, joints, absolute, parents, points, original_K, camera,
         error = np.linalg.norm(pred[:, 2] - observed[:, 2], axis=1)
         frames, rotations, after = _continuous_arm_solution(
             local, delta, accepted, chain, absolute[:, [a,b]], absolute[:, parents[a]],
-            camera, observed[:, 2], error, shot_ids, check)
+            camera, observed[:, 2], error, shot_ids, check, measured=measured_pixels)
         if len(frames):
             values = Rotation.from_matrix(rotations.reshape(-1, 3, 3)).as_rotvec().reshape(-1, 2, 3)
             output[np.ix_(frames, [a,b])] = values
@@ -319,7 +400,7 @@ def refine_linked_motion(directory, result, job, engine, *, check, notify):
     from .background_camera import complete_cutaway_cameras
     from .motion_condition import track_shots
     from .recovery import recover_camera
-    from .runtime import _short_camera_continuity, digest, measure_gravity, save_npz
+    from .runtime import _short_camera_continuity, digest, measure_gravity, refine_camera_projection, save_npz
     from .shot_detection import camera_shots
     from .timeline import validity
     from ..utils.runtime_torso_optimization import save_composed_motion
@@ -356,7 +437,18 @@ def refine_linked_motion(directory, result, job, engine, *, check, notify):
     folder.mkdir(exist_ok=True)
     device = engine.device if engine.device.type != 'xpu' else 'cpu'
     video = task / 'input_30fps.mp4'
-    _, textured = camera_shots(video, first, len(joints), check)
+    detected_shots, textured = camera_shots(video, first, len(joints), check)
+    if shots != detected_shots:
+        from .runtime import registered_shot_inputs
+
+        registered = registered_shot_inputs(folder, video, detected_shots, first, dimensions, boxes,
+                                            valid, direct, check) if camera_name == 'vggt' else None
+        if registered is None:
+            # Keep the generated arm motion and protect the final camera's
+            # evidence when this partition cannot be independently verified.
+            return dict(status='incompatible_shot_ranges', adjusted_frames=[0, 0])
+        rt, K, points = registered
+        shots = detected_shots
     continuity = _short_camera_continuity(video, first, valid, direct, check)
     gravity = measure_gravity(video, rt, K, shots, first, folder, device, check, notify,
                               diagnostics={}, observation_support=direct if not direct.all() else None,
@@ -370,6 +462,7 @@ def refine_linked_motion(directory, result, job, engine, *, check, notify):
                                     gravity=gravity, track_start=first, observation_support=direct,
                                     image_continuity=continuity, shot_images=textured, shot_edge_limit=30,
                                     register_cutaways=register, check=check)
+    camera = refine_camera_projection(camera, K, points, joints, direct, report, check=check)
     # The background solution determines the viewpoint. Observations from a
     # rejected body fit still need independent support before moving an arm.
     arm_support = direct.copy()
@@ -384,6 +477,6 @@ def refine_linked_motion(directory, result, job, engine, *, check, notify):
     save_composed_motion({**motion, 'poses': corrected}, result, engine.smpl_model_path)
     # The camera fit uses the original arm positions.
     save_npz(task / 'camera_arm_reference.npz', joints=joints[:, 18:22],
-             motion_sha256=digest(Path(result + '.npz')))
+             motion_sha256=digest(Path(result + '.npz')), framed_before_wrists=True)
     return dict(status='applied', adjusted_frames=mask.sum(axis=0).tolist(),
                 before_median_px=float(np.median(before[mask])), after_median_px=float(np.median(after[mask])))

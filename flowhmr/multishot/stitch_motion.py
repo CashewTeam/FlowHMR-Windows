@@ -390,8 +390,25 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
             print(f'  [stitch] skipped image-supported arm transition: {exc}', flush=True)
     origin, report = stitch_fragments(origin_parts, first, last, cuts=cuts, references=references, observed_arms=arms)
     save_composed_motion(origin, os.path.join(sub_dir, f'{name}_seed{seed}_origin'), engine.smpl_model_path)
+    original_arms = None
     if has_final:
         final, report = stitch_fragments(final_parts, first, last, cuts=cuts, references=references, observed_arms=arms)
+        if cache_static and shots:
+            # Reuse direct observations from the actual fragment crops.
+            # No additional detector, model pass or change to the raw motion.
+            from .fragment_arms import align_fragment_arms
+            try:
+                poses, adjusted, reference = align_fragment_arms(
+                    final, engine.smpl_model_path, observed_points, K, detected,
+                    validity(final.get('valid_frames'), len(observed_points)), shots, image_size_hw, check)
+            except (OSError, ValueError, KeyError, BadZipFile, np.linalg.LinAlgError) as exc:
+                check()
+                report['arm_alignment'] = dict(status='unavailable', reason=str(exc))
+            else:
+                if adjusted.any():
+                    original_arms = reference
+                    final = {**final, 'poses': poses}
+                    report['arm_alignment'] = dict(status='applied', frames=adjusted.sum(0).tolist())
         save_composed_motion(final, os.path.join(sub_dir, f'{name}_seed{seed}'), engine.smpl_model_path)
     if share_camera or cache_static:
         motion = final if has_final else origin
@@ -401,6 +418,11 @@ def generate_fragments(engine, video_path, working_video, sub_dir, name, parts, 
         save_npz(packet, RT=raw, K=K, points=observed_points, valid=valid,
                  image_size_hw=np.array(image_size_hw), track_start=first, observed_frames=first+np.flatnonzero(detected))
         final_stem = f'{name}_seed{seed}' + ('' if has_final else '_origin')
+        if original_arms is not None:
+            # Keep the same fit on retry, then check the delivered joints.
+            save_npz(Path(sub_dir)/'camera_arm_reference.npz', joints=original_arms,
+                     motion_sha256=file_revision_digest(Path(sub_dir)/f'{final_stem}.npz'),
+                     framed_before_wrists=True)
         save_json(packet.with_suffix('.json'), dict(shots=shots, video_sha256=video_hash,
             sha256=file_revision_digest(packet), motion_sha256=file_revision_digest(Path(sub_dir)/f'{final_stem}.npz')))
         report['shared_camera_inputs'] = True

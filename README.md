@@ -6,13 +6,19 @@
 
 **[下载 Windows 便携版](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest/download/FlowHMR-Windows.zip)** · [查看发布说明](https://github.com/xiaoerofficial021-collab/FlowHMR-Windows/releases/latest) · [FlowHMR 论文](https://arxiv.org/abs/2610.03691)
 
-## v0.4.3 更新
+## v0.5.0 更新
 
-- **手指校正预览。** 切换到另一根已绑定的手指关节后，蒙皮和骨架仍显示之前的调整。
-- **便携版升级。** 修复了旧版更新器下载后在暂存阶段报错的问题。
-- **多人任务的磁盘占用。** 开启人物交叉优化（SAM 2.1）时，拆分成员和重跑任务会优先通过硬链接共享掩码缓存。跨盘或文件系统不支持硬链接时自动复制。
+- **手指重定向**　握拳、伸指时指节扭曲和抖动更少，修复了部分 PMX 模型拇指弯曲异常的问题。
+- **重定向编辑器**　换上全新人形剪影。可直接点选 3D 骨骼，实时查看校正效果，切换关节也会保留之前的调整。
+- **相机反求**　减少快速运镜和近景中的人物漂移与手腕错位。
+- **动作恢复**　跳跃高度更准，快速转身或多人遮挡时跟踪更稳。
+- **原片预览**　可在原片上显示或隐藏识别点和动作骨架。
+- **操作体验**　3D 拖动更跟手，视图外也能按空格播放或暂停。
+- **显存优化**　SAM 自动规划显存，不足时尝试减小批次重试。
+- **导出修复**　改善 VMD、FBX、GLB 和多镜头相机导出。
+- **自动更新**　可分别开关自动检查和弹窗提醒，也可只忽略某个版本。
 
-[完整更新说明](docs/release-windows.md) · [上一版 v0.4.2](docs/release-windows-v0.4.2.md)
+[完整更新说明](docs/release-windows.md) · [上一版 v0.4.3](docs/release-windows-v0.4.3.md)
 
 ## MMD 动作导出与可选 Blender 插件
 

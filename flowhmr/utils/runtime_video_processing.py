@@ -447,6 +447,9 @@ class VideoProcessor:
 
             result = merge_result_identities(result, sam2_identity_objects)
             result.shots = shots
+        elif find_shots and isinstance(self.detector, YOLOXHumanDetector):
+            from .track_recovery import recover_tracks
+            recover_tracks(result, video_path, self.detector, cancel_check or (lambda: None))
         return result
 
     # Post-processing (all static)

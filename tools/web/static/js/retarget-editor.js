@@ -1,7 +1,7 @@
 import { $, el, show } from "./utils.js";
 import { appError, message as m, setAttr, setText, t } from "./i18n.js";
 import { drawRetargetSource, jointLabel } from "./retarget-source-view.js";
-import { BODY_REQUIRED, CHAINS, descends, jointFitsChain, JOINT_COUNT, normalizeRetargetProfile, profileIssue, rootMappingIssue } from "./retarget-profile.js";
+import { BODY_REQUIRED, CHAINS, correctionTargets, descends, jointFitsChain, JOINT_COUNT, normalizeRetargetProfile, profileIssue, rootMappingIssue } from "./retarget-profile.js";
 import { createRetargetTargetView } from "./retarget-target-view.js";
 import { createRetargetShortcuts, probeAction } from "./retarget-shortcuts.js";
 import { fillMirroredBindings, makeRetargetMirror, oppositeJoint } from "./retarget-mirror.js";
@@ -29,7 +29,7 @@ let lastSkin = false;
 try { lastSkin=localStorage.getItem(SKIN_PREF)==="on"; } catch { /* use bone view */ }
 
 export function openRetargetEditor({ asset, bones, sourceRest, initial, initialPose, native, useBuiltinInitially, nativeIk, skeleton,
-  presetOptions, builtinPreset, deletePreset, resetBuiltin, saveBuiltin, suggestedMap, build, accept, cancel, applyLive }) {
+  presetOptions, builtinPreset, deletePreset, resetBuiltin, saveBuiltin, suggestedMap, build, accept, cancel, applyLive, onPreview }) {
   const {name,kind}=asset;
   const dialog=$("retargetDialog"), source=$("retargetSourceDiagram"), canvas=$("retargetTargetCanvas");
   const search=$("retargetSearch"), list=$("retargetBoneList"), axes=$("retargetAxes"), correction=$("retargetOffsets");
@@ -49,8 +49,8 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   const rootSettings=(pose)=>({rootRotation:[...(pose?.rootRotation??zero())],rootTranslation:[...(pose?.rootTranslation??zero())]});
   let rootOffset = rootSettings(basePose);
   let tab="body", joint=0, ik=null, ikMode=(initial ? basePose.ikMode : null)??"ik", pending=null;
-  let measurement=null, busy=false, accepted=false, disposed=false, moving, resizing, targetIndices, needWrist;
-  let liveMirror=true, referenceMode="auto", guideDone=false, probe=null, shortcutIssue=null;
+  let measurement=null, busy=false, accepted=false, disposed=false, moving, resizing, targetIndices, needWrist, picks;
+  let liveMirror=basePose.mirror ?? true, referenceMode="auto", guideDone=false, probe=null, shortcutIssue=null;
   // Explicit unmatches stay empty until the user rebinds them or runs
   // Match by Name. A mirror retry for an unrelated joint must not undo them.
   let mirrorExcluded=new Set();
@@ -84,7 +84,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   const selectedBone = () => bones[activeIndex()];
   const slotLabel = () => ik ? m(`retarget.${ik}`) : joint==="root" ? m("retarget.motion_root") : jointLabel(joint);
   const slotType = () => ik ? "ik" : joint==="root" ? "root" : "joint";
-  const editable = () => !ik && (joint==="root" || activeIndex()>=0);
+  const editable = () => !ik && (joint==="root" || activeIndex()>=0) && !candidateIssue();
   const canMove = () => joint==="root" || !!selectedBone()?.movable;
   const rootKey = (group) => group==="rotations" ? "rootRotation" : "rootTranslation";
   const rootOrJoint = (group) => joint==="root" ? rootOffset[rootKey(group)] : profile[group][joint];
@@ -162,8 +162,10 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   }
   function navigation() {
     const keys=m("retarget.probe_keys",shortcuts.labels());
-    setText($("retargetNavigation"),shortcutIssue ? m(shortcutIssue) : probe ? m("retarget.probe_active",{action:probeAction(probe)}) :
-      activeIndex()>=0 ? keys : m("retarget.navigation"));
+    let text=activeIndex()>=0 ? keys : m("retarget.navigation");
+    if(probe)text=m(canApplyProbe(probe)?"retarget.probe_edit":"retarget.probe_active",{action:probeAction(probe)});
+    if(shortcutIssue)text=m(shortcutIssue);
+    setText($("retargetNavigation"),text);
     const help=$("retargetTutorialKeys");
     if(help)setText(help,keys);
   }
@@ -289,20 +291,29 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     sync();
   }
   function eligible(id) {
-    if (!ik && joint>=22 && profile.map[joint<37?20:21]<0)return false;
+    if (!ik && joint>=22 && profile.map[joint<37?20:21]<0)return profile.map.includes(id);
     if (!ik)return true;
     if (kind==="pmx")return bones[id].ikEffector>=0;
     const first=profile.map[CHAINS[ik][0]];
     return !profile.map.includes(id) && first!==id && !descends(bones,id,first);
   }
+  function selectJoint(id) {
+    if(busy || managingPresets || gallery.confirming)return;
+    if(id!=="root" && !(profile.map[id]>=0))return;
+    if(previewing)setPreviewing(false);
+    selectSlot(id,{section:steps(tab).includes(id)?tab:scopeFor(id),suggest:false});
+    correction.open=true;
+    correction.scrollIntoView({block:"nearest"});
+    canvas.focus({preventScroll:true});
+  }
   function pickBone(id) {
-    if(busy||!eligible(id))return;
+    if(busy)return;
+    // Only the motion root can share the hips. An occupied joint is a
+    // selection, never a tentative replacement for the previous joint.
     const mapped=profile.map.indexOf(id);
-    if(!ik && tab!=="body" && binding()>=0 && mapped!==joint && steps(tab).includes(mapped)) {
-      selectSlot(mapped,{section:tab,suggest:false});
-      canvas.focus({preventScroll:true});
-      return;
-    }
+    if(!ik && mapped>=0 && !(joint==="root" && mapped===0))return selectJoint(mapped);
+    if(!ik && id===profile.root && mapped<0 && joint!==0)return selectJoint("root");
+    if(!eligible(id))return;
     targetView.endInspection();shortcutIssue=null;guideDone=false;mirrorStatus();
     if(pending?.id!==id)choose(id);
     sync();
@@ -321,7 +332,8 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
       const button=el("button","",label);
       button.type="button";button.dataset.targetBone=i;button.title=parentTrail(i);
       button.setAttribute("aria-pressed",String(i===selected));
-      button.onclick=()=>pickBone(i);
+      // A filtered search explicitly selects a replacement by name.
+      button.onclick=()=>pickBone(query ? i : picks?.get(i) ?? i);
       return button;
     }));
     if(!results.length)list.append(el("span","retarget-small",m(needWrist && joint>=22?"retarget.choose_wrist":"retarget.no_results")));
@@ -509,6 +521,8 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     profile=normalizeRetargetProfile(picked.profile);
     nativeSelected=picked.useNative ?? !!picked.preset?.builtin;
     basePose=picked.offsets;rootOffset=rootSettings(basePose);ikMode=basePose.ikMode;
+    liveMirror=basePose.mirror ?? true;
+    mirrorButton.setAttribute("aria-pressed",String(liveMirror));
     loadedPreset=picked.preset ?? null;
     wantedPreset=false;presetName.value=loadedPreset?.name ?? defaultPresetName;
     pending=null;mirrorExcluded.clear();guideSkipped.clear();guideDone=false;mirrorStatus();
@@ -523,7 +537,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
       drawCorrections();
       if(pending){presetControls();saveAvailability();return;}
     }
-    if(!live || validate() || pendingNeedsConfirm())return;
+    if((mapping && !live) || validate() || pendingNeedsConfirm())return;
     if(!mapping && applyLive) {
       if(!liveFrame)liveFrame=requestAnimationFrame(()=>{
         liveFrame=0;
@@ -532,6 +546,11 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     } else rebuild=setTimeout(()=>{if(dialog.open && !busy && !probe)void test(false,true);},135);
   }
   function sync() {
+    // An occupied source slot is in correction mode. Empty slots, the
+    // motion root and IK controllers still need the original target IDs.
+    picks = !ik && joint!=="root" && binding()>=0
+      ? correctionTargets(bones,profile.map) : null;
+    if(picks && profile.root>=0 && joint!==0)picks.set(profile.root,profile.root);
     const context=tab+":"+(ik??joint);
     if(list.dataset.context!==context) {list.dataset.context=context;list.scrollTop=0;}
     dialog.querySelectorAll("[data-retarget-tab]").forEach((button)=>button.setAttribute("aria-pressed",String(button.dataset.retargetTab===tab)));
@@ -588,7 +607,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
         targetView.endInspection();remember();ikMode=mode;changed(true);
       };
     }
-    ({indices:targetIndices,needWrist}=targetView.set({tab,map:profile.map,
+    ({indices:targetIndices,needWrist}=targetView.set({tab,map:profile.map,picks,
       suggested:tab==="body"?suggestedMap:currentSuggestions(),active:activeIndex(),eligible,busy}));
     searchBones();refreshAxes();drawCorrections();details();navigation();presetControls();
     const invalid=validate();
@@ -616,6 +635,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
       if(!final) {
         const result=await build(settings(),signal);
         signal.throwIfAborted();measurement=result;live=true;
+        if(!silent)setPreviewing(true);
       } else {
         await accept(settings(),run.signal,request);
         run.signal.throwIfAborted();accepted=true;closeEditor("saved");
@@ -660,6 +680,9 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     if(before.excluded.size || before.guideSkipped.size || count || JSON.stringify(before.profile)!==JSON.stringify(profile))remember(before);
     pending=null;guideSkipped.clear();guideDone=false;mirrorStatus(note);changed(true);
   }
+  function canApplyProbe(mode) {
+    return mode!=="scale" && !pending && !ik && joint!=="root" && binding()>=0;
+  }
   function startProbe(mode) {
     const index=activeIndex(), bone=bones[index];
     if(busy || !bone) {shortcutIssue="retarget.probe_pick";navigation();return;}
@@ -667,9 +690,18 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     targetView.endInspection();
     shortcutIssue=null;
     if(mode==="move" && !bone.movable) {shortcutIssue="retarget.probe_no_move";navigation();return;}
-    if(targetView.startInspection(mode,index,()=>{
+    if(targetView.startInspection(mode,index,(edit)=>{
       probe=null;shortcutIssue=null;navigation();
-      if(live && !validate() && !pending) changed(false);
+      if(edit && canApplyProbe(mode) && edit.values.every(Number.isFinite)) {
+        const precision=edit.group==="rotations"?1:3;
+        const values=edit.values.map(value=>Number(value.toFixed(precision)));
+        const current=valuesFor(edit.group);
+        if(values.every((value,i)=>value===current[i]))return;
+        remember();
+        setValues(edit.group,values);
+        refreshAxes();
+        changed(false);
+      }
     }))probe=mode;
     else shortcutIssue="retarget.probe_unavailable";
     navigation();
@@ -752,10 +784,30 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   };
   presetBox.open=true;
   $("retargetClose").onclick=()=>{if(!busy)closeEditor("cancel");};
-  preview.onclick=()=>void test(false);
+  let previewing=false, editPosition;
+  function setPreviewing(enabled) {
+    if(enabled===previewing)return;
+    if(enabled) {
+      onPreview?.();
+      editPosition=[dialog.offsetLeft,dialog.offsetTop];
+      shortcuts.close();
+    }
+    previewing=enabled;
+    dialog.toggleAttribute("data-previewing",enabled);
+    preview.dataset.i18n=enabled?"retarget.back_to_edit":"retarget.preview";
+    setText(preview,m(preview.dataset.i18n));
+    if(!dialog.open)return;
+    if(enabled)place(innerWidth-dialog.offsetWidth-8,topLimit());
+    else place(...editPosition);
+  }
+  preview.onclick=()=>{
+    if(previewing)setPreviewing(false);
+    else void test(false);
+  };
   save.onclick=()=>void test(true);
   function dispose() {
     if(disposed)return;
+    setPreviewing(false);
     disposed=true;run.abort();liveRun?.abort();clearTimeout(rebuild);
     if(liveFrame)cancelAnimationFrame(liveFrame);
     if(!accepted)cancel();
@@ -766,6 +818,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   }
   function escape() {
     if(busy||managingPresets)return;
+    if(previewing){setPreviewing(false);return;}
     if(gallery.confirming){gallery.dismiss();return;}
     if(targetView.endInspection() || targetView.closeMenu(true))return;
     if(shortcuts.open){shortcuts.close();return;}
@@ -777,6 +830,10 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   window.addEventListener("keydown",(event)=>{
     if(!dialog.open || event.defaultPrevented || event.isComposing || document.querySelector("dialog:modal"))return;
     const input=event.target.isContentEditable || event.target.closest?.("input,textarea,select,[role=textbox]");
+    if(previewing) {
+      if(event.key==="Escape") {event.preventDefault();escape();}
+      return;
+    }
     if(!shortcuts.owns(event) && (!probe || event.key!=="Escape" || input))return;
     const typing=input && !event.target.matches?.("input:is([type=range],[type=checkbox],[type=radio],[type=button])");
     if(!typing && (!probe || event.key!=="Escape") && shortcuts.handle(event))return;
@@ -786,7 +843,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
       event.preventDefault();event.stopPropagation();undo();return;
     }
     if(!input && event.key==="Enter" && probe) {
-      event.preventDefault();event.stopPropagation();targetView.endInspection();return;
+      event.preventDefault();event.stopPropagation();targetView.endInspection(true);return;
     }
     if(event.key==="Enter" && event.target===canvas && !confirm.disabled) {
       event.preventDefault();event.stopPropagation();confirmMatch();return;
@@ -824,7 +881,7 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
     moving={id:event.pointerId,x:event.clientX-box.left,y:event.clientY-box.top};
     grip.setPointerCapture(event.pointerId);
   },opt);
-  grip.addEventListener("pointermove",(e)=>{if(e.pointerId===moving?.id)place(e.clientX-moving.x,e.clientY-moving.y,true);},opt);
+  grip.addEventListener("pointermove",(e)=>{if(e.pointerId===moving?.id)place(e.clientX-moving.x,e.clientY-moving.y,!previewing);},opt);
   grip.addEventListener("lostpointercapture",()=>{moving=null;},opt);
   resizeGrip.addEventListener("pointerdown",(event)=>{
     if(event.button!==0)return;
@@ -860,5 +917,5 @@ export function openRetargetEditor({ asset, bones, sourceRest, initial, initialP
   place(...(lastPosition??[Math.min(viewer.left+10,innerWidth*.17),Math.max(48,viewer.top+10)]));
   if(lastSize)size(...lastSize);
   canvas.focus({preventScroll:true});
-  return {close:()=>closeEditor("cancel")};
+  return {selectJoint,close:()=>closeEditor("cancel")};
 }

@@ -52,7 +52,7 @@ export async function bakeRetargetGlb(actors, stem, signal) {
       if (allocated + count > maxComponents) throw appError("retarget.export_limit");
       allocated+=count;
       const time=Float32Array.from({length:frames},(_,i)=>i/fps);
-      const data=nodes.map((node)=>({node, position:new Float32Array(frames*3), rotation:new Float32Array(frames*4)}));
+      const data=nodes.map((node)=>({node, time, position:new Float32Array(frames*3), rotation:new Float32Array(frames*4)}));
       const visibility = sceneTrack.visible_ranges?.flatMap(([a,b]) => [a-sourceStart,b-sourceStart])
         ?? [start,start+motion.frames];
       const visibilityFrames = Array.from(new Set([0,...visibility.filter(f => f >= 0 && f < frames),frames-1])).sort((a,b)=>a-b);

@@ -1,4 +1,4 @@
-"""Bound SAM's resident weights on staged, dedicated GPUs."""
+"""Bound SAM's resident weights on dedicated GPUs, including mid-job downgrades."""
 
 from contextlib import closing
 from itertools import chain
@@ -8,7 +8,7 @@ import torch
 from .sam_batch import MIB, SAMBatchPlanner, SAMMemoryError, memory_error_resource, require_inference_ram
 
 
-def _size(module):
+def module_bytes(module):
     return sum(t.numel() * t.element_size() for t in chain(module.parameters(), module.buffers()))
 
 
@@ -32,9 +32,11 @@ class _StreamedBlock(torch.nn.Module):
 class SAMPlacement:
     """Scoped to one automatic SAM stage. The engine parks the model afterwards."""
 
-    def __init__(self, model, device):
+    def __init__(self, model, device, *, park_inactive=None):
         self.model = model
         self.device = device
+        self.park_inactive = park_inactive
+        self.repacked = False
         self.encoder = getattr(getattr(model, "backbone", None), "encoder", None)
         self.original = None
 
@@ -59,12 +61,38 @@ class SAMPlacement:
         # During a mid-job downgrade the blocks are already on the GPU.
         # Check RAM before moving them, and leave the stage parked on failure.
         if any(t.device.type != "cpu" for t in blocks.parameters()):
-            require_inference_ram(_size(blocks) + 256 * MIB)
+            require_inference_ram(module_bytes(blocks) + 256 * MIB)
             blocks.to("cpu")
         self.original = blocks
         self.encoder.blocks = torch.nn.ModuleList(_StreamedBlock(block) for block in blocks)
         planner.release_cache()
         print("  [sam] Low VRAM: streaming encoder layers from RAM, keeping GPU inference", flush=True)
+        return True
+
+    def _move_streamed(self, planner, layer):
+        try:
+            self.model.to(self.device)
+        except (MemoryError, RuntimeError, OSError) as error:
+            if memory_error_resource(error) == "vram":
+                raise SAMMemoryError("vram") from error
+            raise
+        if planner.before_batch().vram_room < layer + 256 * MIB:
+            raise SAMMemoryError("vram")
+
+    def repack(self, planner):
+        """Release partially occupied CUDA segments once after a mid-stage downgrade."""
+        if not self.streaming or self.repacked or planner.shared_gpu:
+            return False
+        self.repacked = True
+        memory = planner.before_batch()
+        layer = max(map(module_bytes, self.original))
+        if memory.fragmented < 64 * MIB or memory.vram_room + memory.fragmented < 256 * MIB + layer:
+            return False
+        require_inference_ram(module_bytes(self.model) - module_bytes(self.original) + 256 * MIB)
+        self.model.to("cpu")
+        planner.release_cache()
+        self._move_streamed(planner, layer)
+        print("  [sam] Repacked streamed model to release fragmented VRAM", flush=True)
         return True
 
     def load(self):
@@ -75,7 +103,7 @@ class SAMPlacement:
 
             # A one-frame plan must fit *after* moving weights. Leave space for
             # allocator rounding, the first forward, and a transient block.
-            weights = _size(self.model)
+            weights = module_bytes(self.model)
             if planner.before_batch().vram_room >= weights + 512 * MIB:
                 try:
                     self.model.to(self.device)
@@ -88,14 +116,11 @@ class SAMPlacement:
                 self.model.to("cpu")
                 planner.release_cache()
             blocks = self.encoder.blocks
-            # One crop (256 MiB), the largest streamed layer and alignment.
-            minimum = weights - _size(blocks) + max(map(_size, blocks)) + 320 * MIB
+            # Leave room for one crop and a layer. Check actual allocator
+            # rounding after transfer, rather than charging a second fixed pad.
+            layer = max(map(module_bytes, blocks))
+            minimum = weights - module_bytes(blocks) + layer + 256 * MIB
             if planner.before_batch().vram_room < minimum:
                 raise SAMMemoryError("vram")
             self.stream(planner)
-            try:
-                self.model.to(self.device)
-            except (MemoryError, RuntimeError, OSError) as error:
-                if memory_error_resource(error) == "vram":
-                    raise SAMMemoryError("vram") from error
-                raise
+            self._move_streamed(planner, layer)

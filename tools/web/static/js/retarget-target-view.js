@@ -1,6 +1,6 @@
 import { Box3, MathUtils, Matrix3, MOUSE, OrthographicCamera, Quaternion, Vector3 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { $, el, show } from "./utils.js";
+import { $, el, show, edgeDistance } from "./utils.js";
 import { createBoneInspection } from "./retarget-inspection.js";
 
 const UP = new Vector3(0, 1, 0);
@@ -12,12 +12,6 @@ const OVERLAP_RADIUS = 5;
 const Z = new Vector3(0, 0, 1);
 const OCTAHEDRON_FACES = [[0,2,1],[0,3,2],[0,4,3],[0,1,4],[5,1,2],[5,2,3],[5,3,4],[5,4,1]];
 const FACE_LIGHT = new Vector3(-.38,.65,1).normalize();
-
-function edgeDistance(p, a, b) {
-  const dx=b.x-a.x, dy=b.y-a.y;
-  const t=MathUtils.clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy || 1),0,1);
-  return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
-}
 
 function insideFace(p, a, b, c) {
   const cross=(v,w)=>(p.x-w.x)*(v.y-w.y)-(v.x-w.x)*(p.y-w.y);
@@ -86,7 +80,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
   const basisMatrix=new Matrix3();
   let viewKey, state, basis, origin, coords = [], shown = new Set(), inspection, probe, lastPointer;
   let corrections=new Map(), correctionsDirty=false, skinVisible=false;
-  let width = 1, height = 1, half = 1, drawFrame = 0, projected = [], faces = [], cones = false;
+  let width = 1, height = 1, half = 1, drawFrame = 0, projected = [], byId = new Map(), faces = [], cones = false;
   let cursor = null, hot = -1, down = null, busy = false, manuallyMoved = false;
 
   function descendants(root) {
@@ -200,29 +194,66 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     if (menu.childElementCount) closeMenu();
   }
 
+  let viewDirty = true;
   function invalidate() {
+    viewDirty = true;
+    requestDraw();
+  }
+
+  function requestDraw() {
     if (!drawFrame) drawFrame = requestAnimationFrame(draw);
+  }
+
+  function hoveredBone() {
+    if (!cursor || busy || down?.moved || probe) return -1;
+    return ranksAt(cursor.x, cursor.y)[0]?.id ?? -1;
+  }
+
+  function edgeOwner(head, tip) {
+    if (state.picks) return state.picks.get(head) ?? state.picks.get(tip);
+    return state.mapped.has(head) ? head : tip;
   }
 
   function ranksAt(x, y) {
     const candidates = [];
     for (const p of projected) {
-      if (!p.visible || !state.eligible(p.id)) continue;
+      if (!p.visible) continue;
+      const id = state.picks ? state.picks.get(p.id) : p.id;
+      if (id == null || !state.eligible(id)) continue;
       const distance = Math.hypot(p.x - x, p.y - y);
-      if (distance <= HIT_RADIUS) candidates.push({ ...p, distance });
+      if (distance <= HIT_RADIUS) candidates.push({ ...p, id, distance });
     }
     if (!candidates.length && cones) {
-      const found=new Set();
       for (const face of faces) {
         const {id, vertices:[a,b,c], z}=face;
-        if (found.has(id) || !state.eligible(id)) continue;
+        if (id == null || !state.eligible(id)) continue;
         if (insideFace({x,y},a,b,c) || edgeDistance({x,y},a,b) <= 2) {
-          found.add(id);
           candidates.push({id,x,y,z,distance:0});
         }
       }
     }
-    return candidates.sort((a, b) => a.distance - b.distance || a.z - b.z || a.id - b.id);
+    if (!candidates.length) {
+      // A line represents the rotation of its parent bone. Prefer a mapped
+      // endpoint when a rig inserts extra helper bones along the limb.
+      for (const tip of projected) {
+        const head = byId.get(bones[tip.id].parent);
+        if (!head?.visible || !tip.visible) continue;
+        const id = edgeOwner(head.id, tip.id);
+        if (!state.mapped.has(id) || !state.eligible(id)) continue;
+        const distance = edgeDistance({x,y},head,tip);
+        if (distance <= 5) candidates.push({id, z:head.z, distance, visible:false});
+      }
+    }
+    candidates.sort((a, b) => a.distance - b.distance || a.z - b.z || a.id - b.id);
+    // Collapse aliases before building the overlap menu. Keep distinct
+    // mapped bones selectable even if they project to the same pixel.
+    if (candidates.length < 2) return candidates;
+    const seen = new Set();
+    return candidates.filter(candidate => {
+      if (seen.has(candidate.id)) return false;
+      seen.add(candidate.id);
+      return true;
+    });
   }
 
   function highlight(id) {
@@ -258,6 +289,11 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
   function draw() {
     drawFrame = 0;
     if (!context || !state || !coords.length || width < 2 || height < 2) return;
+    // Hover only affects the 2D overlay. Reuse the last skin and skip the
+    // canvas work entirely while the pointer stays over the same bone.
+    const redrawView = viewDirty;
+    viewDirty = false;
+    if (!redrawView && hoveredBone() === hot) return;
     const outline = getComputedStyle(host).getPropertyValue("--retarget-bone-outline").trim();
     context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
     context.clearRect(0, 0, width, height);
@@ -269,7 +305,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
       inspection.drag(...probe.delta,camera,2*half/height/camera.zoom);
       probe.delta=null;
     }
-    if(skinVisible && basis) {
+    if(redrawView && skinVisible && basis) {
       try {
         inspectionView().drawSkin(camera,width,height,Math.min(devicePixelRatio||1,2));
       } catch {
@@ -286,12 +322,12 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
       return { x, y, z: pixel.z, visible: pixel.z >= -1 && pixel.z <= 1 && x >= 0 && x <= width && y >= 0 && y <= height };
     };
     projected = visible.map((id) => ({id,...project(positions[id])}));
-    const byId = new Map(projected.map((p) => [p.id, p]));
+    byId = new Map(projected.map((p) => [p.id, p]));
     faces = [];
     if (cones) {
       const hasMainRig=state.landmarks.size>=10 || state.mapped.size>=10;
       for (const id of visible) {
-        // Keep structural/hair/cloth controls as pickable lines and dots. Nine
+        // Keep structural/hair/cloth controls as lines and dots. Nine
         // overlapping helper shapes can otherwise obscure the actual limb.
         if (hasMainRig && !state.landmarks.has(id) && !state.mapped.has(id) && id!==state.active) continue;
         const parent = bones[id].parent;
@@ -304,18 +340,19 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
         const vertices=[head,...[[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y])=>
           new Vector3(x*radius,y*radius,0).applyQuaternion(turn).add(center)),tip];
         const screens=vertices.map(project);
+        const owner=edgeOwner(parent, id);
         for (const [i,j,k] of OCTAHEDRON_FACES) {
           const [a,b,c] = [screens[i],screens[j],screens[k]];
           const area=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
           if (area >= -.03 || [a,b,c].some((p)=>p.z < -1 || p.z > 1)) continue;
           const u=vertices[j].clone().sub(vertices[i]), v=vertices[k].clone().sub(vertices[i]);
           const light=u.cross(v).transformDirection(camera.matrixWorldInverse).dot(FACE_LIGHT);
-          faces.push({id, vertices:[a,b,c], z:(a.z+b.z+c.z)/3, light});
+          faces.push({id:owner, vertices:[a,b,c], z:(a.z+b.z+c.z)/3, light});
         }
       }
       faces.sort((a,b)=>b.z-a.z);
     }
-    highlight(cursor && !busy && !down?.moved && !probe ? ranksAt(cursor.x,cursor.y)[0]?.id ?? -1 : -1);
+    highlight(hoveredBone());
     const sorted = [...projected].sort((a, b) => b.z - a.z);
     const limit = (p) => p.z >= -1 && p.z <= 1;
     const { active, mapped, landmarks, eligible } = state;
@@ -361,14 +398,16 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
     drawAxes();
   }
 
-  function endInspection() {
+  function endInspection(commit=false) {
     if(!probe)return false;
+    if(commit===true && probe.delta && drawFrame) {cancelAnimationFrame(drawFrame);draw();}
+    const edit=commit===true ? inspection.edit() : null;
     const done=probe.finished;
     probe=null;
     orbit.enabled=true;
     inspection.end();
     delete host.dataset.inspecting;
-    done();
+    done(edit);
     invalidate();
     return true;
   }
@@ -459,7 +498,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
   orbit.addEventListener("change", () => { manuallyMoved = true; closeMenu(); invalidate(); });
   canvas.addEventListener("pointerdown", (event) => {
     if(probe) {
-      if(event.button===0 || event.button===2)endInspection();
+      if(event.button===0 || event.button===2)endInspection(event.button===0);
       event.preventDefault();event.stopImmediatePropagation();return;
     }
     closeMenu();
@@ -479,7 +518,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
   },{signal,capture:true});
   window.addEventListener("blur",endInspection,{signal});
   window.addEventListener("pointerup", (event) => {
-    if (down?.id === event.pointerId && event.target !== canvas) { down = null; invalidate(); }
+    if (down?.id === event.pointerId && event.target !== canvas) { down = null; requestDraw(); }
   }, { signal });
   canvas.addEventListener("pointermove", (event) => {
     cursor = hit(event);
@@ -500,9 +539,9 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
         down.moved = true;
       }
     }
-    invalidate();
+    requestDraw();
   }, { signal });
-  canvas.addEventListener("pointerleave", () => { cursor = null; invalidate(); }, { signal });
+  canvas.addEventListener("pointerleave", () => { cursor = null; requestDraw(); }, { signal });
   canvas.addEventListener("pointerup", (event) => {
     if (down?.id !== event.pointerId) return;
     const valid = down.pick && !down.moved && !busy;
@@ -519,10 +558,10 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
         else onPick(first.id);
       }
     }
-    invalidate();
+    requestDraw();
   }, { signal });
   for (const type of ["pointercancel", "lostpointercapture"]) canvas.addEventListener(type, (event) => {
-    if (down?.id === event.pointerId) { down = null; invalidate(); }
+    if (down?.id === event.pointerId) { down = null; requestDraw(); }
   }, { signal });
   canvas.addEventListener("auxclick", (event) => event.preventDefault(), { signal });
   canvas.addEventListener("wheel", (event) => {
@@ -578,7 +617,7 @@ export function createRetargetTargetView(bones, onPick, trail, signal, asset = n
       host.dataset.scope = tab;
       const mapped = new Set(map.filter((i) => i >= 0));
       const landmarks = new Set(suggested.filter((i) => i >= 0));
-      state = { map,suggested,active,eligible,mapped,landmarks };
+      state = { map,suggested,active,eligible,mapped,landmarks,picks:next.picks };
       busy = next.busy;
       closeMenu();
       const key = tab === "body" ? tab : tab + ":" + (map[tab === "left" ? 20 : 21] < 0 ?

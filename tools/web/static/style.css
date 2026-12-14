@@ -256,7 +256,13 @@ body { display: flex; flex-direction: column; height: 100vh; }
 .person-actions button { flex: 1 1 122px; min-width: 0; }
 
 /* ---------------------------------------------------------------- video preview */
-.preview-title { font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 65%; }
+.source-video-card > .card-head { gap: 8px; }
+.preview-toggle {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; cursor: pointer;
+  font-size: 12px; color: var(--text); white-space: nowrap;
+}
+.preview-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--active); cursor: pointer; }
+.preview-title { min-width: 0; margin-left: auto; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 65%; }
 .preview-stage {
   position: relative; margin-top: 12px; aspect-ratio: 16 / 10; max-height: 360px; width: 100%;
   border-radius: 10px; overflow: hidden; background: #0f1115;
@@ -265,6 +271,18 @@ body { display: flex; flex-direction: column; height: 100vh; }
 #previewCanvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #previewCanvas.pickable { pointer-events: auto; cursor: pointer; }
 #previewVideo[controls] + #previewCanvas { clip-path: inset(0 0 40px); }
+.preview-legend {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 3px 14px;
+  margin-top: 6px; font-size: 11px; line-height: 16px; color: var(--muted);
+}
+/* Keep the video in the same place when comparing with the clean frame. */
+.source-video-card:has(#previewOverlays:not(:checked)) .preview-legend { visibility: hidden; }
+.preview-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.preview-legend span::before {
+  content: ""; width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%;
+  background: #132732; box-shadow: 0 0 0 1px #132732;
+}
+#previewProjection::before { background: #2ff3ce; border-color: #122b35; box-shadow: none; }
 .card.attention { box-shadow: 0 0 0 2px #fbbf24, var(--shadow); }
 
 /* ---------------------------------------------------------------- result / viewer */

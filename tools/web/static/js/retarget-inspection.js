@@ -143,6 +143,10 @@ export function createBoneInspection(asset, surface) {
       if(!selection)return;
       const {node,mode,id}=selection;
       reset();
+      // Calibration is relative to the current reference pose. Measure the
+      // complete edit from that pose, including any previous correction.
+      const baseRotation=node.quaternion.clone(), basePosition=node.position.clone();
+      selection.edit=null;
       applyCorrections();
       camera.getWorldQuaternion(cameraRotation);
       if(mode==="move") {
@@ -157,10 +161,20 @@ export function createBoneInspection(asset, surface) {
         spin.setFromEuler(euler.set(y*.012,x*.012,0,"YXZ")).premultiply(parentRotation).multiply(parentRotation.invert());
         node.quaternion.premultiply(spin).normalize();
       } else node.scale.multiplyScalar(MathUtils.clamp(Math.exp((x-y)/125),.25,4));
+      if((x || y) && mode==="rotate") {
+        const rotation=baseRotation.invert().multiply(node.quaternion);
+        const angles=euler.setFromQuaternion(rotation,"XYZ");
+        selection.edit={group:"rotations",values:[angles.x,angles.y,angles.z].map(MathUtils.radToDeg)};
+      } else if((x || y) && mode==="move") {
+        const scale=node.parent.getWorldScale(shift).toArray();
+        const delta=node.position.clone().sub(basePosition).toArray();
+        selection.edit={group:"translations",values:delta.map((v,i)=>MathUtils.clamp(v*Math.abs(scale[i]),-5,5))};
+      }
       node.updateMatrix();
       follow(id,mode);
       updatePositions(id);
     },
+    edit() { return selection?.edit; },
     pose() { return selection || corrections.size ? {positions:worldPositions, affected} : null; },
     drawSkin(camera,w,h,ratio) {
       renderer ??= openSkin();

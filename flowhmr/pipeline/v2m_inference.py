@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Callable, List, Optional
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -17,7 +18,8 @@ from torch import Tensor
 
 from flowhmr.runtime_rocm import uses_shared_memory
 from flowhmr.utils.runtime_capabilities import (
-    EmptyPersonRangeError, LONG_MOTION_EXPERIMENTAL_THRESHOLD, cached_detection_matches, requested_frame_range,
+    EmptyPersonRangeError, LONG_MOTION_EXPERIMENTAL_THRESHOLD, SAMMemoryError,
+    cached_detection_matches, requested_frame_range,
 )
 from flowhmr.utils.runtime_image_io import write_image
 from flowhmr.utils.runtime_video_processing import find_ffmpeg
@@ -487,8 +489,38 @@ class V2MInferenceEngine:
         )
         return name, path
 
+    def _park_for_sam(self):
+        """Convert a resident engine to the normal staged lifecycle, without restarting SAM."""
+        from flowhmr.utils.sam_batch import MIB, require_inference_ram
+        from flowhmr.utils.sam_placement import module_bytes
+
+        detector = self.proc.detector
+        estimator = self.sam_extractor.estimator
+        require_inference_ram(module_bytes(self.pipeline) + module_bytes(detector.model) + 256 * MIB)
+        # Register ownership before transfers. Even a failed transfer must not
+        # leave a partially moved model on the unconditional resident path.
+        self._staged_models = {
+            StageName.DETECTION: (detector.model, detector),
+            StageName.FEATURE_EXTRACT: (estimator.model, estimator),
+            StageName.GENERATION: (self.pipeline, None),
+        }
+        self._active_stage = StageName.FEATURE_EXTRACT
+        detector.model.to("cpu")
+        detector.device = torch.device("cpu")
+        self.pipeline.to("cpu")
+        print("  [sam] VRAM pressure: parked detector and generator; continuing this batch", flush=True)
+
     def _activate_stage(self, stage=None, *, adaptive_sam=False):
         if not self._staged_models:
+            self._sam_placement = None
+            if adaptive_sam and stage == StageName.FEATURE_EXTRACT and self.device.type == "cuda":
+                from flowhmr.utils.sam_placement import SAMPlacement
+
+                estimator = getattr(self.sam_extractor, "estimator", None)
+                if (estimator is not None and torch.device(estimator.device) == self.device
+                        and getattr(self.proc, "detector", None) is not None):
+                    self._sam_placement = SAMPlacement(estimator.model, self.device,
+                                                       park_inactive=self._park_for_sam)
             return
         stage = stage if stage in self._staged_models else None
         if stage == self._active_stage:
@@ -1123,13 +1155,13 @@ class V2MInferenceEngine:
                       hamer: bool = False,
                       hamer_stride: int = 1,
                       hand_smooth_strength: float = 15.0,
-                      hand_smooth_preset: str = "standard",
+                      hand_smooth_preset: str = "auto",
                       vggt_frame_interval: int = 1,
                       static_camera: bool = False,
                       person_selector: Callable = None,
                       progress_callback: Callable[[StageName, int, str], None] = None,
                       cancel_check: Callable[[], None] = None,
-                      sam_chunk_size: int | None = 16,
+                      sam_chunk_size: int | None = None,
                       sam_hand_stride: int = 1,
                       details_callback: Callable[[dict], None] = None,
                       sam2_mask_payload: dict | None = None,
@@ -1229,6 +1261,7 @@ class V2MInferenceEngine:
             "vggt_camera.npz", "static_camera.npz", "sam3d_feat.pt", "sam3d_feat_static.pt",
             "sam3d_feat.pt.batch.json", "sam3d_feat_static.pt.batch.json",
             "sam3d_feat.pt.hands.npy", "sam3d_feat_static.pt.hands.npy",
+            "sam3d_feat.pt.observations.npz", "sam3d_feat_static.pt.observations.npz",
         ))
 
         prepared = None
@@ -1374,6 +1407,10 @@ class V2MInferenceEngine:
                                  person_track={key: joined[key] for key in ("track_id","num_frames","start","end")},
                                  track_fragments=joined["source_tracks"])
                 track = result.tracks[track_idx]
+                if len(offered) == 1 and track.source_fragments:
+                    _details(selection_auto=True, selected_person=0, track_fragments=[
+                        dict(track_id=int(part.track_id), start=int(part.frames[0]), end=int(part.frames[-1]))
+                        for part in track.source_fragments])
                 print(f"  [bbox] track {track.track_id}: length={track.length} "
                       f"frame_range=[{int(track.frames.min())},{int(track.frames.max())}] "
                       f"/ total={result.total_frames}")
@@ -1402,8 +1439,38 @@ class V2MInferenceEngine:
                 from flowhmr.multishot.stitch_motion import fragment_inputs, generate_fragments
 
                 parts = fragment_inputs(data, s, e, video_meta.width, video_meta.height)
+                has_mask_ids = "sam2_input_key" in data or len(data.get("sam2_object_ids", ())) > 0
             else:
                 parts = []
+                has_mask_ids = False
+
+        # Confirmed selections may come from an earlier tracking pass.
+        # Never rewrite inputs associated with a generated or prepared motion.
+        if (detection_cached and 1 < len(parts) <= 4 and prepared is None and not has_mask_ids
+                and not sam2_identity_objects and sam2_mask_payload is None
+                and shot_ranges is None and shared_camera is None and parts[0][0] == s and parts[-1][1] == e
+                and all(len(p[3]) == p[1]-p[0]+1 for p in parts)
+                and not any(Path(path).exists() for path in dependent_paths)
+                and not (Path(sub_dir)/"linked").exists() and not (Path(output_dir)/"motion.npz").exists()):
+            from flowhmr.utils.track_recovery import recover_saved_join, MAX_SEARCH
+            from flowhmr.utils.runtime_video_processing import YOLOXHumanDetector
+            if (isinstance(self.proc.detector, YOLOXHumanDetector)
+                    and all(1 < y[0]-x[1] <= MAX_SEARCH+1 for x,y in zip(parts,parts[1:]))):
+                self._activate_stage(StageName.DETECTION)
+                try:
+                    recovered = recover_saved_join(working_video, parts, self.proc.detector,
+                                                   cancel_check or (lambda: None))
+                finally:
+                    self.release_stage()
+                if recovered is not None:
+                    from flowhmr.multishot.runtime import save_npz
+                    detected_frames = np.arange(s, e+1)
+                    with np.load(bbox_npz_path) as data:
+                        prior = {key: data[key] for key in data.files if not key.startswith("fragment_")}
+                    prior.update(bbox=recovered, observed_frames=detected_frames,
+                                 bytetrack_ids=np.unique([part[2] for part in parts]))
+                    save_npz(bbox_npz_path, **prior)
+                    parts = []
 
         if parts:
             from flowhmr.multishot.motion_condition import observed_motion_frames, track_shots
@@ -1455,7 +1522,10 @@ class V2MInferenceEngine:
         shots = track_shots(shot_ranges, s, e)
         can_observe = getattr(self.sam_extractor, "estimator", None) is not None
         edited_track = len(shots) > 1 and can_observe
-        record_observations = edited_track or shared_camera is not None or (static_camera and can_observe)
+        require_observations = edited_track or shared_camera is not None or (static_camera and can_observe)
+        # Reuse the body pass for the source overlay on moving single shots.
+        # Legacy motion tokens can be reused while a body-only pass fills missing 2D observations.
+        record_observations = require_observations or can_observe
         if record_observations:
             tracked = np.arange(s, e + 1) if detected_frames is None else detected_frames
             observed, usable = observed_motion_frames(tracked, s, t_track)
@@ -1589,9 +1659,12 @@ class V2MInferenceEngine:
                             and np.array_equal(saved["source_frames"], np.arange(s, e + 1))
                             and np.array_equal(saved.get("boxes"), bbox_track)):
                         body_observations = orientation
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError, TypeError, IndexError, EOFError, BadZipFile):
                 pass
-            feature_cached = body_observations is not None
+            if require_observations:
+                feature_cached = body_observations is not None
+        need_preview = (feature_cached and record_observations and body_observations is None
+                        and extract_hand_boxes is not None)
         need_hand_boxes = hamer and load_hand_boxes(hand_boxes_path, t_track) is None
         if feature_cached:
             batch = {"requested": sam_chunk_size, "actual": min(t_track, sam_chunk_size) if sam_chunk_size else None,
@@ -1600,11 +1673,11 @@ class V2MInferenceEngine:
                 batch.update(cached_batch)
             _details(sam_batch={**batch, "reused": True})
             print(f"  [sam] skip (exists): {feat_pt_path}")
-        if feature_cached and not need_hand_boxes:
+        if feature_cached and not need_hand_boxes and not need_preview:
             _pcb(StageName.FEATURE_EXTRACT, 100, "SAM cached")
         else:
             if feature_cached:
-                print("  [sam] cached tokens have no hand boxes; recovering boxes only")
+                print("  [sam] reusing motion tokens; recovering missing body observations or hand boxes")
             elif os.path.exists(feat_pt_path):
                 print(f"  [sam] invalid cached features, expected ({t_track}, 3072); recomputing")
             with np.load(bbox_npz_path) as data:
@@ -1646,7 +1719,8 @@ class V2MInferenceEngine:
             def _sam_progress(stage, current, total, message):
                 if total and total > 0:
                     pct = min(95, int(current / total * 95))
-                    desc = (f"正在补提取手框 · {current} / {total} 帧" if feature_cached
+                    desc = (f"正在补提取 2D 关节 · {current} / {total} 帧" if need_preview
+                            else f"正在补提取手框 · {current} / {total} 帧" if feature_cached
                             else f"SAM: {current}/{total} frames")
                     _pcb(StageName.FEATURE_EXTRACT, pct, desc)
 
@@ -1712,15 +1786,28 @@ class V2MInferenceEngine:
                 if not feature_cached:
                     _details(sam_batch=batch.copy())
                 print(f"  [sam] batch={batch['actual']}, requested={sam_chunk_size}", flush=True)
+            observation_chunks = []
+            if need_preview or (record_observations and not feature_cached):
+                sam_args["observations_out"] = observation_chunks
             if feature_cached:
-                hand_boxes = extract_hand_boxes(working_video, **sam_args)
+                # The body pass already computes the 70 landmarks needed by the
+                # preview. Do not run the hand decoder or overwrite cached boxes.
+                try:
+                    recovered_boxes = extract_hand_boxes(working_video, **sam_args)
+                except (SAMMemoryError, torch.cuda.OutOfMemoryError) as exc:
+                    if need_hand_boxes or require_observations or not need_preview:
+                        raise
+                    # A legacy cache is sufficient to generate motion even if
+                    # the optional preview pass exhausted all memory retries.
+                    print(f"  [sam] skip optional 2D preview recovery: {exc}", flush=True)
+                    observation_chunks.clear()
+                    sam_args.pop("observations_out", None)
+                    recovered_boxes = None
+                hand_boxes = recovered_boxes if need_hand_boxes else None
             else:
                 box_chunks = []
                 if extract_hand_boxes is not None:
                     sam_args["hand_boxes_out"] = box_chunks
-                observation_chunks = []
-                if record_observations:
-                    sam_args["observations_out"] = observation_chunks
                 tokens = self.sam_extractor.extract_video_tokens(working_video, token_dim=3072, **sam_args)
                 tokens = tokens.contiguous().cpu().to(torch.float32)
                 if tokens.shape != (t_track, 3072):
@@ -1729,13 +1816,15 @@ class V2MInferenceEngine:
                         f"expected ({t_track}, 3072); incomplete features were not cached."
                     )
                 hand_boxes = np.concatenate(box_chunks) if box_chunks else None
-                if record_observations:
-                    points = np.concatenate([row["points"] for row in observation_chunks])
-                    body_observations = np.concatenate([row["orientation"] for row in observation_chunks])
-                    if points.shape != (t_track,70,3) or body_observations.shape != (t_track,3,3):
-                        raise ValueError("SAM body observations do not match the selected track")
-                    save_npz(observations_path, points=points, orientation=body_observations,
-                             boxes=bbox_track, K=camera_result.K, source_frames=np.arange(s,e+1))
+            if "observations_out" in sam_args:
+                if not observation_chunks:
+                    raise ValueError("SAM returned no body observations")
+                points = np.concatenate([row["points"] for row in observation_chunks])
+                body_observations = np.concatenate([row["orientation"] for row in observation_chunks])
+                if points.shape != (t_track,70,3) or body_observations.shape != (t_track,3,3):
+                    raise ValueError("SAM body observations do not match the selected track")
+                save_npz(observations_path, points=points, orientation=body_observations,
+                         boxes=bbox_track, K=camera_result.K, source_frames=np.arange(s,e+1))
             if hand_boxes is not None:
                 if hand_boxes.shape != (t_track, 2, 4):
                     raise ValueError("SAM hand boxes do not match the selected track")
@@ -1827,6 +1916,16 @@ class V2MInferenceEngine:
                 support = support_offsets(points, camera_result.K, bbox_track, observed, joints, lift, stationary, hw)
                 if support is not None:
                     _details(support_motion=dict(displacement_m=np.ptp(support, axis=0).tolist()))
+                elif not lift.any() and prepared is None and sam2_mask_payload is None:
+                    # Correct slow root drift before contact IK so planted feet
+                    # are solved in the corrected world, never dragged afterward.
+                    from flowhmr.utils.fixed_drift import fixed_drift_offsets
+
+                    drift = fixed_drift_offsets(points, camera_result.K, observed, joints, hw, stationary,
+                                                check=cancel_check or (lambda: None))
+                    if drift is not None:
+                        output = place_support(output, drift)
+                        _details(fixed_camera_drift=dict(displacement_m=np.ptp(drift, axis=0).tolist()))
             if lift.any():
                 travel = None if edited_track or evidence or support is not None else landing_offsets(lift, points, observed, joints)
                 output = apply_lift(output, lift, travel)

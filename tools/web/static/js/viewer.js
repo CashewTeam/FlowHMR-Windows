@@ -2,7 +2,7 @@
 // and synchronisation with the source video.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { $, show, personColor } from "./utils.js";
+import { $, show, personColor, edgeDistance } from "./utils.js";
 import { appError, localize, message as m, setAttr, setText, t } from "./i18n.js";
 import * as api from "./api.js";
 import { initPreviewCharacter } from "./preview-character.js";
@@ -102,8 +102,9 @@ export function initViewer(preview) {
   camera.position.copy(defaultTarget).add(frontOffset);
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.target.copy(defaultTarget);
-  controls.enableDamping = true;
-  controls.dampingFactor = 0.08;
+  // Pointer moves already update the camera. Apply the full delta before the
+  // next paint so panning and orbiting stop with the pointer at any frame rate.
+  controls.enableDamping = false;
   controls.minDistance = 0.8;
   controls.maxDistance = 25;
 
@@ -1149,7 +1150,11 @@ export function initViewer(preview) {
       updateSourceCamera();
     }
     labelBody();
-  }, (error) => setText($("viewportObject"), error));
+  }, (error) => setText($("viewportObject"), error), () => {
+    if (sourceView && (cameraNeedsSourceBody || !sourceFrameValid || !sourceActorVisible(state.visualFrame))) {
+      setProjection(orbitCamera);
+    }
+  });
   $("retargetDialog").addEventListener("close",syncSkeletonDisplay);
 
   function updateOrthographic() {
@@ -1180,10 +1185,14 @@ export function initViewer(preview) {
   };
   const gizmo = $("viewGizmo");
   const gizmoButtons = [...gizmo.querySelectorAll("[data-view]")];
+  const gizmoRotation = new THREE.Quaternion(0, 0, 0, 0);
   const inverseView = new THREE.Quaternion();
   const projected = new THREE.Vector3();
   function updateGizmo() {
-    inverseView.copy(camera.quaternion).invert();
+    // Panning and following an actor only change the camera position.
+    if (Math.abs(gizmoRotation.dot(camera.quaternion)) > 1 - 1e-12) return;
+    gizmoRotation.copy(camera.quaternion);
+    inverseView.copy(gizmoRotation).invert();
     for (const button of gizmoButtons) {
       projected.copy(views[button.dataset.view]).applyQuaternion(inverseView);
       const x = 46 + projected.x * 28;
@@ -1199,12 +1208,11 @@ export function initViewer(preview) {
       }
     }
   }
-  controls.addEventListener("change", () => { updateGizmo(); invalidate(); });
+  controls.addEventListener("change", invalidate);
   controls.addEventListener("start", () => {
     setText($("viewportName"), m(camera === orthographic ? "view.user_orthographic" : "view.user_perspective"));
   });
   controls.update();
-  updateGizmo();
 
   function setProjection(next) {
     if (sourceView) {
@@ -1229,25 +1237,16 @@ export function initViewer(preview) {
     }
     updateOrthographic();
     controls.update();
-    updateGizmo();
     setText($("viewportName"), m(camera === orthographic ? "view.user_orthographic" : "view.user_perspective"));
     invalidate();
   }
-  function clearOrbitInertia() {
-    const damping = controls.enableDamping;
-    controls.enableDamping = false;
-    controls.update();
-    controls.enableDamping = damping;
-  }
   function setView(name) {
     const direction = views[name];
-    clearOrbitInertia();
     setProjection(orthographic);
     const distance = camera.position.distanceTo(controls.target);
     camera.position.copy(controls.target).addScaledVector(direction, distance);
     controls.update();
     updateOrthographic();
-    updateGizmo();
     zoom.target = distance;
     setText($("viewportName"), m("view.orthographic_direction", { direction: m(`view.${name}`) }));
   }
@@ -1333,7 +1332,6 @@ export function initViewer(preview) {
     showing: () => sourceView,
     exit: () => setProjection(orbitCamera),
     enter: () => {
-      clearOrbitInertia();
       orbitCamera = camera;
       sourceView = true;
       controls.enabled = false;
@@ -1495,6 +1493,59 @@ export function initViewer(preview) {
   const boneAxis = new THREE.Vector3(0, 0, 1), boneHead = new THREE.Vector3(), boneDirection = new THREE.Vector3();
   const boneScale = new THREE.Vector3(), boneRotation = new THREE.Quaternion(), boneMatrix = new THREE.Matrix4();
   const inverseActor = new THREE.Matrix4();
+  function pickSkeletonJoint(event) {
+    if (sourceBodyPreview() || (sourceView && !sourceFrameValid)) return;
+    const bounds = renderer.domElement.getBoundingClientRect();
+    const [left, top, width, height] = sourceView
+      ? sourceViewport(bounds.width, bounds.height, cameraData.image_size_hw)
+      : [0, 0, bounds.width, bounds.height];
+    const cursor = { x: event.clientX - bounds.left - left, y: event.clientY - bounds.top - top };
+    if (cursor.x < 0 || cursor.y < 0 || cursor.x > width || cursor.y > height) return;
+    const hits = [];
+    for (const actor of actors) {
+      if (!actor.character || !actor.group.visible || !actor.skeleton?.group.visible) continue;
+      if (character.editingActor && actor !== character.editingActor) continue;
+      const { points, parents } = actor.skeleton;
+      const map = actor.character.rig.sourceToTarget;
+      const projected = [];
+      for (let joint = 0; joint < parents.length; joint++) {
+        if (!(map[joint] >= 0)) continue;
+        const p = new THREE.Vector3().fromBufferAttribute(points, joint)
+          .applyMatrix4(actor.skeleton.group.matrixWorld).project(camera);
+        if (p.z < -1 || p.z > 1) continue;
+        p.x = width * (1 + p.x) / 2;
+        p.y = height * (1 - p.y) / 2;
+        projected[joint] = p;
+        const distance = Math.hypot(p.x - cursor.x, p.y - cursor.y);
+        if (distance <= 8) hits.push({ actor, joint, distance, depth: p.z });
+        const parent = parents[joint], head = projected[parent];
+        if (!head) continue;
+        const line = edgeDistance(cursor, head, p);
+        // Prefer a joint marker over the shaft of an adjacent bone.
+        if (line <= 5) hits.push({ actor, joint: parent, distance: line + 9, depth: head.z });
+      }
+    }
+    const hit = hits.sort((a, b) => a.distance - b.distance || a.depth - b.depth)[0];
+    if (hit) character.selectJoint(hit.actor, hit.joint);
+  }
+
+  let skeletonPress;
+  renderer.domElement.addEventListener("pointerdown", (event) => {
+    skeletonPress = event.isPrimary && event.button === 0 && !event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey
+      ? { id: event.pointerId, x: event.clientX, y: event.clientY } : null;
+  });
+  function movedFromPress(event) {
+    return skeletonPress?.id !== event.pointerId || Math.hypot(event.clientX - skeletonPress.x, event.clientY - skeletonPress.y) > 5;
+  }
+  renderer.domElement.addEventListener("pointermove", (event) => {
+    if (skeletonPress && movedFromPress(event)) skeletonPress = null;
+  });
+  renderer.domElement.addEventListener("pointercancel", () => { skeletonPress = null; });
+  renderer.domElement.addEventListener("pointerup", (event) => {
+    if (!movedFromPress(event)) pickSkeletonJoint(event);
+    skeletonPress = null;
+  });
+
   function drawSkeletonFrame(actor, frame) {
     const { skeleton } = actor;
     if (!skeleton?.group.visible) return;
@@ -1798,9 +1849,9 @@ export function initViewer(preview) {
     const distance = m ? Math.max(4, height * 2.4, width * 1.7) : frontOffset.length();
     controls.target.set(root.x, height * 0.5, root.z);
     camera.position.copy(controls.target).addScaledVector(direction, distance);
-    zoom.target = camera.position.distanceTo(controls.target);
     state.prevRoot.copy(root);
     controls.update();
+    zoom.target = camera.position.distanceTo(controls.target);
     updateOrthographic();
     invalidate();
   }
@@ -1810,7 +1861,6 @@ export function initViewer(preview) {
   }
 
   function frameDefaultView() {
-    clearOrbitInertia();
     setProjection(perspective);
     frameView(frontDirection);
   }
@@ -1953,10 +2003,10 @@ export function initViewer(preview) {
   window.addEventListener("keydown", (e) => {
     const target = e.target;
     if (e.defaultPrevented || e.isComposing || !(target instanceof Element)) return;
-    if (e.code === "Space") {
-      if (!state.meta || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || target.isContentEditable
+    if (e.code === "Space" || e.key === " ") {
+      if (!state.meta || $("btnPlay").disabled || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || target.isContentEditable
           || document.querySelector("dialog:modal")
-          || target.closest('input:not([type="range"]), select, textarea, [contenteditable="true"]')) return;
+          || target.closest('textarea, [role="textbox"], input:not([type]), input:is([type="text"],[type="search"],[type="email"],[type="url"],[type="password"],[type="tel"])')) return;
       e.preventDefault();
       if (!e.repeat) $("btnPlay").click();
       return;
@@ -2032,7 +2082,6 @@ export function initViewer(preview) {
       }
     }
     const zooming = !sourceView && applyZoom();
-    const orbiting = !sourceView && controls.update();
     if (dirty) {
       dirty = false;
       const d = camera.position.distanceTo(controls.target);
@@ -2052,9 +2101,12 @@ export function initViewer(preview) {
           renderer.render(scene, camera);
           renderer.setScissorTest(false);
         }
-      } else renderer.render(scene, camera);
+      } else {
+        updateGizmo();
+        renderer.render(scene, camera);
+      }
     }
-    if (state.playing || zooming || orbiting) {
+    if (state.playing || zooming) {
       if (!renderRequest) renderRequest = requestAnimationFrame(tick);
     } else state.lastT = 0;
   }

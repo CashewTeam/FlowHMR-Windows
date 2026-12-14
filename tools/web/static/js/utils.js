@@ -2,6 +2,13 @@ import { getLanguage, setText, t } from "./i18n.js";
 
 export const $ = (id) => document.getElementById(id);
 
+export function edgeDistance(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const projection = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1);
+  const t = Math.max(0, Math.min(1, projection));
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+
 export function show(el, visible = true) {
   (typeof el === "string" ? $(el) : el).classList.toggle("hidden", !visible);
 }

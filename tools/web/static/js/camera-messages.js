@@ -30,6 +30,10 @@ export function multishotMessage(value) {
 export function cameraStatusMessage(status) {
   const operation = cameraOperationMessage(status);
   if (operation) return operation;
+  if (status.camera_state === 'failed') {
+    const match = /同一机位可靠对齐。原视频第 (\d+)–(\d+) 帧/.exec(status.error || '');
+    if (match) return m('camera.join_failed', { start: match[1], end: match[2] });
+  }
   if (status.camera_state === 'ready' && status.quality?.degraded) return m('camera.degraded_ready');
   return multishotMessage(status.message) ?? m(`camera.${status.camera_state ?? 'none'}`);
 }
@@ -68,6 +72,10 @@ export function cameraQualityMessage(quality, coverage) {
     : quality?.reason === 'camera_coverage' ? m('camera.confidence_hint') : '';
   const range = quality?.projection_warning;
   const alignment = range && m('camera.projection_warning', { start: range[0] + 1, end: range[1] });
-  const notices = [gravity, gaps, alignment].filter(Boolean);
+  const frameNotice = (key, bounds) => bounds && m(key, { start: bounds[0] + 1, end: bounds[1] });
+  const motionGap = gaps && frameNotice('camera.motion_gap', coverage?.missing_motion_ranges?.[0]);
+  const cameraGap = gaps && frameNotice('camera.missing_range',
+    (coverage?.camera_only_gaps ?? coverage?.missing_source_ranges)?.[0]);
+  const notices = [gravity, gaps, motionGap, cameraGap, alignment].filter(Boolean);
   return notices.length > 1 ? () => notices.map(localize).join(' ') : notices[0] || '';
 }

@@ -37,7 +37,7 @@ export function initUpload(bus) {
   };
 
   dz.addEventListener("click", () => input.click());
-  dz.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") input.click(); });
+  dz.addEventListener("keydown", (e) => { if (e.key === "Enter" || (e.key === " " && $("btnPlay").disabled)) input.click(); });
   input.addEventListener("change", (e) => { pick(e.target.files[0]); e.target.value = ""; });
   ["dragenter", "dragover"].forEach((t) => dz.addEventListener(t, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
   ["dragleave", "drop"].forEach((t) => dz.addEventListener(t, (e) => { e.preventDefault(); dz.classList.remove("drag"); }));

@@ -72,6 +72,10 @@
       <div class="card-head">
         <h3 class="card-title editor-title"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="m7 6 3 2-3 2z"/></svg><span data-i18n="source.title">视频编辑器</span></h3>
         <span class="preview-title" id="previewTitle"></span>
+        <label class="preview-toggle hidden" id="previewToggle">
+          <input type="checkbox" id="previewOverlays" checked aria-controls="previewCanvas previewLegend">
+          <span data-i18n="source.overlays">预览叠加</span>
+        </label>
       </div>
       <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="选择视频" data-i18n-label="source.choose">
         <input type="file" id="fileInput" accept="video/*" hidden>
@@ -93,6 +97,10 @@
       <div class="preview-stage hidden" id="previewBox">
         <video id="previewVideo" playsinline preload="auto" tabindex="0" aria-label="原视频预览" data-i18n-label="source.preview"></video>
         <canvas id="previewCanvas"></canvas>
+      </div>
+      <div id="previewLegend" class="preview-legend hidden">
+        <span data-i18n="source.observed">2D 识别</span>
+        <span id="previewProjection" data-i18n="source.projected">动作投影</span>
       </div>
       <p class="card-help hidden" id="previewIssue" role="status"></p>
     </section>
@@ -252,11 +260,12 @@
         <label class="field camera-mode hidden" id="handSuppressRow">
           <span data-i18n="hamer.suppress">遮挡与颤动抑制</span>
           <select class="input" id="optHandSuppress" aria-describedby="handSuppressHint">
+            <option value="auto" selected data-i18n="hamer.suppress_auto">自动</option>
             <option value="off" data-i18n="hamer.suppress_off">关闭</option>
-            <option value="standard" selected data-i18n="hamer.suppress_standard">标准</option>
+            <option value="standard" data-i18n="hamer.suppress_standard">标准</option>
             <option value="strong" data-i18n="hamer.suppress_strong">强力</option>
           </select>
-          <span class="setting-help" id="handSuppressHint" data-i18n="hamer.suppress_hint">手部遮挡越多，强度应该越大</span>
+          <span class="setting-help" id="handSuppressHint" data-i18n="hamer.suppress_hint">自动模式根据双手重叠、手框大小和抖动程度，逐帧分别调节左右手。</span>
         </label>
         <hr class="property-divider">
         <div class="setting-row">

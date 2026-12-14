@@ -82,6 +82,21 @@ class SAMAutoBatchTest(unittest.TestCase):
         self.assertEqual(memory.reusable, 400 * mib)
         self.assertEqual(memory.vram_room, (4096 - 3000 + 400 - 768) * mib)
 
+    def test_live_stats_clear_a_removed_quota_and_unreported_budget(self):
+        planner = self.planner
+        memory = self.sam._Memory(0, 0, 0, 0, allocator_limit=3072 * self.mib, reserved=2000 * self.mib)
+        planner.record(1, memory, succeeded=True)
+        self.assertEqual(planner.info["allocator_free_mib"], 1072)
+        memory.allocator_limit = 0
+        planner.record(2, memory, succeeded=True)
+        self.assertNotIn("allocator_limit_mib", planner.info)
+        self.assertNotIn("allocator_free_mib", planner.info)
+        memory.vram_unreported = True
+        planner.record(1, memory, succeeded=True)
+        self.assertNotIn("free_mib", planner.info)
+        self.assertNotIn("driver_free_mib", planner.info)
+        self.assertEqual(planner.info["max_batch"], 2)
+
     def test_another_process_does_not_inflate_future_per_frame_cost(self):
         planner, mib = self.planner, self.mib
         before = self.sam._Memory(0, 6000 * mib, 0, 0, vram_free=6000 * mib)
@@ -168,6 +183,46 @@ class SAMAutoBatchTest(unittest.TestCase):
             planner.shared_gpu = True
             self.assertFalse(placement.stream(planner))
 
+    def test_resident_pressure_parks_once_before_streaming_and_repacking(self):
+        import torch
+        from flowhmr.utils.sam_placement import SAMPlacement
+
+        planner = self.planner
+        model = torch.nn.Module()
+        model.backbone = torch.nn.Module()
+        encoder = model.backbone.encoder = torch.nn.Module()
+        encoder.blocks = original = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+        park = Mock()
+        placement = SAMPlacement(model, planner.device, park_inactive=park)
+        memory = self.sam._Memory(0, 0, 0, 0, vram_room=180*self.mib, fragmented=156*self.mib)
+        recovered = self.sam._Memory(0, 0, 0, 0, vram_room=336*self.mib)
+        with (patch.object(planner, "release_cache"), patch.object(model, "to") as move,
+              patch.object(planner, "before_batch", side_effect=[memory, recovered]),
+              patch("flowhmr.utils.sam_placement.require_inference_ram")):
+            self.assertTrue(planner.stream_weights(placement))
+            self.assertFalse(placement.streaming)
+            self.assertTrue(planner.info["parked_inactive"])
+            self.assertTrue(planner.stream_weights(placement))
+            self.assertTrue(placement.streaming)
+            self.assertTrue(planner.stream_weights(placement))
+            self.assertTrue(planner.info["repacked"])
+            self.assertFalse(planner.stream_weights(placement))
+            self.assertEqual([str(c.args[0]) for c in move.call_args_list], ["cpu", "cuda:0"])
+            park.assert_called_once_with()
+            placement.restore()
+            self.assertIs(encoder.blocks, original)
+
+    def test_no_repack_when_even_defragmented_budget_cannot_fit(self):
+        import torch
+        from flowhmr.utils.sam_placement import SAMPlacement
+        model = torch.nn.Module()
+        placement = SAMPlacement(model, self.planner.device)
+        placement.original = torch.nn.ModuleList([torch.nn.Linear(3, 3)])
+        memory = self.sam._Memory(0, 0, 0, 0, vram_room=-100*self.mib, fragmented=150*self.mib)
+        with patch.object(self.planner, "before_batch", return_value=memory), patch.object(model, "to") as move:
+            self.assertFalse(self.planner.stream_weights(placement))
+            move.assert_not_called()
+
     def test_squeezed_budget_is_rechecked_after_releasing_cache(self):
         planner = self.planner
         mib = self.mib
@@ -198,6 +253,34 @@ class SAMAutoBatchTest(unittest.TestCase):
             self.assertTrue(planner.low_memory)
         self.assertEqual(planner.info["retries"], 2)
 
+    def test_cached_tokens_can_recover_body_points_without_hand_decoding(self):
+        import numpy as np
+        import torch
+        from flowhmr.utils import runtime_sam_features as features, runtime_video_processing as video
+
+        extractor = features.Sam3DTokenExtractor.__new__(features.Sam3DTokenExtractor)
+        extractor.estimator = SimpleNamespace(device="cpu")
+        extractor.frame_batch_size, extractor.hand_stride = 2, 1
+        extractor._xpu_backbone = None
+        extractor._get_total_frames = lambda _: 5
+        cap = Mock()
+        cap.get.return_value = 8
+        cap.read.side_effect = [(True, np.full((8, 8, 3), i, np.uint8)) for i in range(5)]
+        observations = []
+
+        def extract(images, *args, **kwargs):
+            self.assertTrue(kwargs["hand_boxes_only"])
+            kwargs["observations_out"].extend(int(frame[0, 0, 0]) for frame in images)
+            return torch.ones(len(images), 2, 4)
+
+        extractor.extract_frames = extract
+        with patch.object(video, "open_video_at_frame", return_value=cap):
+            boxes = extractor.extract_video_hand_boxes("input", bbox_xyxy=torch.zeros(5, 4),
+                K_all=torch.eye(3).repeat(5, 1, 1), observations_out=observations)
+        self.assertEqual(boxes.shape, (5, 2, 4))
+        self.assertEqual(observations, list(range(5)))
+        cap.release.assert_called_once()
+
     def test_oom_replays_queued_frames_and_commits_outputs_once(self):
         import numpy as np
         import torch
@@ -218,7 +301,7 @@ class SAMAutoBatchTest(unittest.TestCase):
         planner.snapshot = planner.before_batch
         planner.begin = planner.release_cache = Mock()
         attempts, boxes, obs, details = [], [], [], []
-        placement = SimpleNamespace(streaming=False)
+        placement = SimpleNamespace(streaming=False, park_inactive=None)
 
         def stream(_planner):
             self.assertFalse(placement.streaming)

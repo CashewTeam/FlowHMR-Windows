@@ -14,7 +14,7 @@ const slot = (actor) => String(actor.number ?? "single");
 const editKey = (actor, id) => `flowhmr-character-edit:${actor.id}:${id}`;
 const temporaryKey = (entry) => `${entry.asset.poseStorageKey}:${entry.actor.id}`;
 
-export function initPreviewCharacter(getActors, onChange, onRestoreError) {
+export function initPreviewCharacter(getActors, onChange, onRestoreError, onPreview) {
   const dialog = $("previewCharacterDialog"), button = $("previewCharacter");
   const folder = $("pmxFolder"), browse = $("pmxBrowse"), model = $("pmxFile");
   const input = $("characterModelFile"), browseFile = $("characterBrowse");
@@ -821,9 +821,10 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
         initial:start && {...start,rotations:corrections?.rotations ?? {},translations:corrections?.translations ?? {}},
         initialPose, useBuiltinInitially:!!native && !map,nativeIk:!!nativeEntry?.rig.nativeIkAvailable,
         suggestedMap:suggested,build:(offsets,lifetime)=>put(offsets,lifetime,false),
-        applyLive:updateTrial,
+        applyLive:updateTrial,onPreview,
         accept:(offsets,lifetime,preset)=>put(offsets,lifetime,true,preset),cancel:()=>finish(true)});
       if(!session)return;
+      session.actor=actor;
       keep=true;
       if(dialog.open)dialog.close("retarget");
       sync();
@@ -833,12 +834,15 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
     }
   }
 
-  async function editActor(actor) {
+  async function editActor(actor, joint) {
     if(!actor?.character || operation || session)return;
     setActorMenu(false);
     focus(actor.id);
     const run=operation=new AbortController();sync();
-    try { await editMapping(actor,null,run.signal); }
+    try {
+      await editMapping(actor,null,run.signal);
+      if(joint!=null && session?.actor===actor)session.selectJoint(joint);
+    }
     catch (cause) { if(!run.signal.aborted)onRestoreError(cause); }
     finally { if(operation===run)operation=null;sync(); }
   }
@@ -926,6 +930,11 @@ export function initPreviewCharacter(getActors, onChange, onRestoreError) {
     open,
     focus,
     get focused() { return currentActor(); },
+    get editingActor() { return session?.actor; },
+    selectJoint(actor,joint) {
+      if(session?.actor===actor)session.selectJoint(joint);
+      else if(!session && !dialog.open && !pendingImport && !restoring)void editActor(actor,joint);
+    },
     get active() { return currentActor()?.character?.asset ?? getActors().find((actor) => actor.character)?.character.asset; },
     releaseActors(actors) {
       session?.close();

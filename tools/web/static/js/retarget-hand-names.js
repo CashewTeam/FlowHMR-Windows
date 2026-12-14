@@ -156,9 +156,15 @@ function resolveHandAliases(bones, labels, mapping) {
       const partialThumb = digit===4 && !numbered(2).length;
       const useZero=zero>=0 && one>=0 && !numbered(3).length && descendant(bones,one,zero) &&
         (partialThumb || (two>=0 && descendant(bones,two,one)));
+      // Match the stock PMX resolver when the user rebinds a wrist. Only
+      // the named 1 -> 2 pair is evidence that the metacarpal was omitted.
+      const stockThumb = (i,n) => bones[i]?.name?.normalize("NFKC").replace(/[\s_.:\-]/gu,"") ===
+        (side ? "右" : "左") + "親指" + n;
+      const shortThumb = digit===4 && names.length===2 && stockThumb(one,1) && stockThumb(two,2) &&
+        descendant(bones,two,one);
       const thumbMeta=digit===4 && names.some(({segment})=>segment==="metacarpal");
       const segmentIndex=(segment)=>{
-        if(typeof segment==="number")return segment-(useZero?0:1);
+        if(typeof segment==="number")return segment-(useZero || shortThumb ? 0 : 1);
         return { metacarpal:thumbMeta?0:-1, first:thumbMeta?1:0, middle:1, last:2 }[segment];
       };
       for(let part=0;part<3;part++) {

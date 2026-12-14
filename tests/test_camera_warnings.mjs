@@ -29,3 +29,27 @@ test('old jobs without projection diagnostics keep their existing messages', () 
   const old = { degraded: true, reason: 'camera_coverage' };
   assert.equal(localize(cameraQualityMessage(old)), t('camera.confidence_hint'));
 });
+
+test('missing motion and missing camera have separate source frame ranges', () => {
+  const coverage = {status: 'partial', valid_frames: 79, total_frames: 100,
+    missing_source_ranges: [[1167,1188]], missing_motion_ranges: [[1167,1179]],
+    camera_only_gaps: [[1179,1188]]};
+  assert.equal(localize(cameraQualityMessage(null, coverage)), [
+    t('camera.partial_coverage', {valid: 79, total: 100}),
+    t('camera.motion_gap', {start:1168, end:1179}),
+    t('camera.missing_range', {start:1180, end:1188}),
+  ].join(' '));
+  assert.equal(localize(cameraQualityMessage(null, {...coverage, camera_only_gaps: []})), [
+    t('camera.partial_coverage', {valid: 79, total: 100}),
+    t('camera.motion_gap', {start:1168, end:1179}),
+  ].join(' '));
+});
+
+test('an incompatible join points to the problem interval without recommending a blind retry', async () => {
+  const {cameraStatusMessage} = await import('../tools/web/static/js/camera-messages.js');
+  const error = 'ValueError: 同一镜头中的人物轨迹片段无法与同一机位可靠对齐。原视频第 130–161 帧的典型投影误差为50.2 像素';
+  assert.equal(localize(cameraStatusMessage({camera_state:'failed',error})),
+    t('camera.join_failed',{start:130,end:161}));
+  assert.equal(localize(cameraStatusMessage({camera_state:'failed',error,available:true})),
+    t('camera.recompute_failed_old'));
+});

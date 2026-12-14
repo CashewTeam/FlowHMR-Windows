@@ -1,7 +1,8 @@
-import { Matrix4, Quaternion, Vector3 } from "three";
+import { Quaternion, Vector3 } from "three";
 import { canWriteVmdBoneName } from "./pmx-vmd.js";
 import { makeHandPairFit } from "./pmx-hand-fit.js";
 import { makePmxNativeIk } from "./pmx-native-ik.js";
+import { fingerRestCorrections, fingerSpreadRotations, palmBasis, selectFingerSpread } from "./retarget-hand-pose.js";
 import { pmxFingerContact, posedFingerContact, fingerPlayback } from "./pmx-finger-contact.js";
 import { flattenJointCorrections, makePoseOffsets, normalizePmxThumbOffsets, PMX_BASELINE_VERSION } from "./pose-offsets.js";
 import { assertRetargetProfile, customJointEdits, descends, measureProportions, normalizeRetargetProfile, targetSkeleton } from "./retarget-profile.js";
@@ -111,76 +112,6 @@ function lateralYaw(left, right) {
   const dz = left.z - right.z;
   if (dx * dx + dz * dz < EPSILON) throw new Error("PMX shoulder direction cannot be determined.");
   return Math.atan2(-dz, dx);
-}
-
-function palmBasis(points, wrist, index, middle, pinky) {
-  if ([wrist, index, middle, pinky].some((i) => i < 0 || !points[i])) return null;
-  const along = points[middle].clone().sub(points[wrist]);
-  const across = points[index].clone().sub(points[pinky]);
-  if (along.lengthSq() < EPSILON) return null;
-  along.normalize();
-  across.addScaledVector(along, -across.dot(along));
-  if (across.lengthSq() < EPSILON) return null;
-  across.normalize();
-  return new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(
-    across, along, across.clone().cross(along).normalize(),
-  ));
-}
-
-function fingerFrame(direction, palm) {
-  if (!direction || direction.lengthSq() < EPSILON) return null;
-  const along = direction.normalize();
-  const normal = new Vector3(0, 0, 1).applyQuaternion(palm);
-  normal.addScaledVector(along, -normal.dot(along));
-  if (normal.lengthSq() < 1e-4) {
-    // A thumb can point nearly along the palm normal in the bind pose.
-    normal.set(1, 0, 0).applyQuaternion(palm);
-    normal.addScaledVector(along, -normal.dot(along));
-  }
-  normal.normalize();
-  const across = new Vector3().crossVectors(along, normal).normalize();
-  return new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(across, along, normal));
-}
-
-function fingerBindOffsets(source, bindPosition, bindRotation, meshRotation, bones, map) {
-  const offsets = new Array(JOINTS);
-  for (let side = 0; side < 2; side++) {
-    const start = 22 + side * 15;
-    const landmarks = [20 + side, start, start + 3, start + 6];
-    const sourcePalm = palmBasis(source, ...landmarks);
-    const targetPalm = palmBasis(bindPosition, ...landmarks.map((joint) => map[joint]));
-    if (!sourcePalm || !targetPalm) continue;
-    for (let joint = start; joint < start + 15; joint++) {
-      const index = map[joint];
-      if (index < 0) continue;
-      const segment = (joint - start) % 3;
-      const sourceDirection = segment === 2 ? source[joint].clone().sub(source[joint - 1])
-        : source[joint + 1].clone().sub(source[joint]);
-      const bind = bindPosition[index];
-      const pmx = bones[index].pmx;
-      let targetDirection = null;
-      if (segment !== 2 && map[joint + 1] >= 0) {
-        targetDirection = bindPosition[map[joint + 1]].clone().sub(bind);
-      } else if (pmx?.connectIndex >= 0 && bones[pmx.connectIndex]?.parent === index) {
-        targetDirection = bindPosition[pmx.connectIndex].clone().sub(bind);
-      } else if (pmx?.offsetPosition) {
-        // PMX tail offsets are still left-handed in the loader's rest data.
-        const [x, y, z] = pmx.offsetPosition;
-        targetDirection = new Vector3(x, y, -z).applyQuaternion(meshRotation);
-      }
-      if ((!targetDirection || targetDirection.lengthSq() < EPSILON) && segment > 0 && map[joint - 1] >= 0) {
-        targetDirection = bind.clone().sub(bindPosition[map[joint - 1]]);
-      }
-      const from = fingerFrame(targetDirection, targetPalm);
-      const to = fingerFrame(sourceDirection, sourcePalm);
-      if (from && to) {
-        // Map target bind-local axes to the SMPL-H rest-local axes.
-        const basis = to.multiply(from.invert()).multiply(bindRotation[index]).normalize();
-        offsets[joint] = { basis, inverse: basis.clone().invert() };
-      }
-    }
-  }
-  return offsets;
 }
 
 function nextSpineJoint(map, joint) {
@@ -529,17 +460,39 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
   const originalRotation = bones.map((b) => quaternion(b.worldQuaternion));
   const bindPosition = originalRest.map((p) => p.clone().sub(meshPosition).applyQuaternion(align).add(meshPosition));
   const bindRotation = originalRotation.map((q) => align.clone().multiply(q).normalize());
-  const fingerOffsets = fingerBindOffsets(source, bindPosition, bindRotation, meshRotation, bones, map);
-  const sourceFingerParent = new Quaternion();
   const restLocal = bones.map((b) => quaternion(b.quaternion));
   const invRestLocal = restLocal.map((q) => q.clone().invert());
   const localPosition = bones.map((b) => vector(b.position));
+  const handReference = {
+    map, source, target: bindPosition,
+    descends(child, ancestor) {
+      for (let parent = parents[child]; parent >= 0; parent = parents[parent]) {
+        if (parent === ancestor) return true;
+      }
+      return false;
+    },
+    tailDirection(i) {
+      const { connectIndex, offsetPosition } = bones[i].pmx ?? {};
+      if (Number.isInteger(connectIndex) && parents[connectIndex] === i) {
+        return bindPosition[connectIndex].clone().sub(bindPosition[i]);
+      }
+      if (!offsetPosition) return null;
+      const [x, y, z] = offsetPosition;
+      // Authored tail offsets retain PMX handedness in the loader.
+      return new Vector3(x, y, -z).multiplyScalar(scale).applyQuaternion(meshRotation);
+    },
+  };
+  const fingerCorrections = fingerRestCorrections(handReference);
+  const fingerSpread = fingerSpreadRotations(handReference);
   const reference = new Array(bones.length);
   const sourceForBone = new Int32Array(bones.length).fill(-1);
   for (let j = 0; j < JOINTS; j++) if (map[j] >= 0) {
     const i = map[j];
     sourceForBone[i] = j;
-    reference[i] = restCorrection(j, map, source, bindPosition).multiply(bindRotation[i]).normalize();
+    // Keep the entire source world rotation, including any unmapped
+    // metacarpal. Convert to target-local space only after calibration.
+    const correction = fingerCorrections.get(j) ?? restCorrection(j, map, source, bindPosition);
+    reference[i] = correction.multiply(bindRotation[i]).normalize();
   }
 
   const shoulderAccessories = new Map();
@@ -749,8 +702,20 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
   const sourceUp = new Vector3(), targetUp = new Vector3();
   const shoulderVector = new Vector3(), shoulderGoal = new Vector3();
 
+  const fingerContact = fingerSpread.size && pmxFingerContact(mesh, map, bindPosition, bindRotation,
+    meshPosition, meshRotation, scale);
+  const adaptedSpread = selectFingerSpread(motion, fingerSpread, fingerContact && ((rotations, hands) => {
+    placeBones(rotations);
+    return fingerContact(worldPosition, worldRotation, hands);
+  }));
+  const fingerWrist = new Quaternion(), fingerTurn = new Quaternion();
+
   function pose(frame, swing, overrides) {
-    const rotations = frame * JOINTS * 4;
+    const start = frame * JOINTS * 4;
+    placeBones(quaternions.subarray(start, start + JOINTS * 4), swing, overrides);
+  }
+
+  function placeBones(rotations, swing, overrides) {
     for (const i of order) {
       const parent = parents[i];
       const parentRotation = parent < 0 ? meshRotation : worldRotation[parent];
@@ -769,19 +734,10 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
       }
       if (j >= 0) {
         const worldOverride = overrides?.get(i);
-        const finger = fingerOffsets[j];
         if (worldOverride) {
           q.copy(parentRotation).invert().multiply(worldOverride).normalize();
-        } else if (finger) {
-          // SMPL-H uses world-oriented bind axes. Cancel its posed parent
-          // before changing basis, then let the target parent drive the chain.
-          const sourceParent = motion.parents[j];
-          sourceFingerParent.fromArray(quaternions, rotations + sourceParent * 4).normalize().invert();
-          sourceRotation.fromArray(quaternions, rotations + j * 4).normalize();
-          q.copy(restLocal[i]).multiply(finger.inverse).multiply(sourceFingerParent)
-            .multiply(sourceRotation).multiply(finger.basis).normalize();
         } else {
-          sourceRotation.fromArray(quaternions, rotations + j * 4).normalize();
+          sourceRotation.fromArray(rotations, j * 4).normalize();
           const span = spineSpans.get(i);
           if (span) sourceRotation.premultiply(span.adjustment);
           if (swing && torso.has(i)) sourceRotation.premultiply(swing);
@@ -792,7 +748,7 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
         const shoulder = shoulderAccessories.get(i);
         if (shoulder !== undefined) {
           const j = sourceForBone[shoulder];
-          sourceRotation.fromArray(quaternions, rotations + j * 4).normalize().multiply(bindRotation[shoulder]);
+          sourceRotation.fromArray(rotations, j * 4).normalize().multiply(bindRotation[shoulder]);
           q.premultiply(accessoryRotation.copy(worldRotation[shoulder]).invert().multiply(sourceRotation)).normalize();
         }
       }
@@ -1260,7 +1216,7 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
     const rootLift = support ? stableRootLift(frame) : 0;
     const swing = poseForGround(frame);
     if (support) plantFeet(frame, swing, rootLift);
-    applyJointEdits();
+    applyJointEdits(frame);
     if (ikMode) placeIkControllers();
     return true;
   }
@@ -1290,8 +1246,8 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
     }
   }
 
-  function applyJointEdits() {
-    if (!edits.joints.size && !tweaks.rotation.size && !tweaks.translation.size) return;
+  function applyJointEdits(frame) {
+    if (!adaptedSpread.size && !edits.joints.size && !tweaks.rotation.size && !tweaks.translation.size) return;
     for (const i of order) {
       const parent = parents[i], p = grants[i], q = localRotation[i], append = appendRotation[i];
       if (p >= 0) {
@@ -1302,12 +1258,21 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
         scaleRotation(append, grantRotation, bones[i].pmx.grant.ratio);
         if (sourceForBone[i] < 0) q.multiply(append);
       }
-      const change = edits.joints.get(sourceForBone[i]);
+      const joint = sourceForBone[i], spread = adaptedSpread.get(joint);
+      const parentRotation = parent < 0 ? meshRotation : worldRotation[parent];
+      if (spread) {
+        // Fit the fingers after the whole-body solve, so hand spacing does
+        // not feed back into the arm fit. The rest of the digit follows FK.
+        const wrist = joint < 37 ? 20 : 21;
+        fingerWrist.fromArray(quaternions, (frame * JOINTS + wrist) * 4).normalize();
+        q.premultiply(fingerTurn.copy(parentRotation).invert().multiply(fingerWrist)
+          .multiply(spread).multiply(fingerWrist.invert()).multiply(parentRotation));
+      }
+      const change = edits.joints.get(joint);
       if (change) q.multiply(change);
-      const rotation = tweaks.rotation.get(sourceForBone[i]);
+      const rotation = tweaks.rotation.get(joint);
       if (rotation) q.multiply(rotation);
       q.normalize();
-      const parentRotation = parent < 0 ? meshRotation : worldRotation[parent];
       const parentPosition = parent < 0 ? meshPosition : worldPosition[parent];
       worldRotation[i].multiplyQuaternions(parentRotation, q);
       localWithEdit(i, worldPosition[i]).multiplyScalar(scale).applyQuaternion(parentRotation).add(parentPosition);
@@ -1520,7 +1485,7 @@ export function createPmxRetarget(mesh, rest, motion, { poseOffsets = null, inde
   }
   const nativeControllers = controllers(nativeIk);
   function createFingerPlayback() {
-    const contact = pmxFingerContact(mesh, map, bindPosition, bindRotation, meshPosition, meshRotation, scale);
+    const contact = fingerContact || pmxFingerContact(mesh, map, bindPosition, bindRotation, meshPosition, meshRotation, scale);
     if (!contact) return null;
     const baseline = new Float32Array(JOINTS * 4);
     const nodes = Array.from(map, (index, j) => {

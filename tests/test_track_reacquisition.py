@@ -43,6 +43,39 @@ class ReacquisitionTest(unittest.TestCase):
             after, reverse = 80, True
             self.assertIsNone(propose_short_gap('clip', tracks, (0,59), lambda: None))
 
+    def test_side_view_requires_consistent_central_clothing_and_layout(self):
+        class Video:
+            def set(self, prop, frame):
+                self.index = frame
+                return True
+
+            def read(self):
+                image = np.full((110, 140, 3), 60, np.uint8)
+                image[50:] = 180
+                if self.index >= 30:
+                    image[:, 28:33] += 60
+                    image[:, 47:52] += 60
+                    if changed:
+                        image[:, 34:46] += 55
+                return True, image
+
+            def release(self):
+                pass
+
+        tracks = [person(0, 24, 1), person(34, 59, 2)]
+        with patch('cv2.VideoCapture', return_value=Video()):
+            # Isolate a borderline whole-box distance while keeping the
+            # central-patch comparison and spatial check on actual pixels.
+            import cv2
+            compare = cv2.compareHist
+            def borderline(a, b, method):
+                return .24 if distance.call_count == 1 else compare(a, b, method)
+            for changed in (False, True):
+                with patch('cv2.compareHist', side_effect=borderline) as distance:
+                    result = propose_short_gap('clip', tracks, (0, 59), lambda: None)
+                    self.assertEqual(distance.call_count, 2)
+                    self.assertEqual(result is None, changed)
+
     def test_ambiguous_or_distant_tracks_do_not_trigger_a_suggestion(self):
         for pair in [
             [person(0,30,1), person(25,59,2)],

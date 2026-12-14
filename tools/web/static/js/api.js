@@ -141,6 +141,7 @@ export const rerunJob = (id, params) => postJson(`/api/jobs/${id}/rerun`, params
 export const cancelJob = (id) => postJson(`/api/jobs/${id}/cancel`);
 export const prepareScene = (id) => postJson(`/api/jobs/${id}/scene`);
 export const getCamera = (id, signal) => json(`/api/jobs/${id}/camera`, { signal, cache: 'no-store' });
+export const getPreviewOverlay = (id, signal) => json(`/api/jobs/${id}/preview-overlay`, { signal, cache: 'no-store' });
 export const cancelCamera = (id, signal) => postJson(`/api/jobs/${id}/camera/cancel`, {}, signal);
 export const getCameraStatus = (id, signal) => json(`/api/jobs/${id}/camera/status`, { signal, cache: 'no-store' });
 export const getCameraReport = (id) => json(`/api/jobs/${id}/camera/report`, { cache: 'no-store' });
